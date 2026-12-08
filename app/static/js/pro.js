@@ -35,7 +35,7 @@
     if (r.status === 401 || r.status === 429) { location.replace("/"); throw new Error("Private"); }
     const t = await r.text();
     let b = null; try { b = t ? JSON.parse(t) : null; } catch { b = { detail: t }; }
-    if (r.status === 503 && attempt < 60 && (!opts || !opts.method || opts.method === "GET")) {
+    if (r.status === 503 && attempt < 400 && (!opts || !opts.method || opts.method === "GET")) {
       if (window.RDKUpdating) window.RDKUpdating(true);
       await new Promise((ok) => setTimeout(ok, 6000));
       return api(path, opts, attempt + 1);

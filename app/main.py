@@ -265,6 +265,7 @@ def create_app(
             "status": "ok",
             "app": settings.app_name,
             "data_loaded": hub.loaded,
+            "serving_snapshot": (not hub.loaded) and snapshot.count() > 0,
             "loaded_at": hub.loaded_at,
             "sports": sports,
         }
@@ -460,7 +461,29 @@ def _self_ping() -> None:
         log.info("self ping failed: %s", type(exc).__name__)
 
 
+def _prewarm_snapshot(hub: Hub) -> None:
+    """Save every sport's fixture list (as the app requests it) so the next cold start
+    can show any tab instantly, not just the ones someone opened."""
+    sports = hub.snapshot()
+    snapshot.put("/api/sports", [s.describe() for s in sports.values()])
+    for sid, sport in sports.items():
+        try:
+            info = sport.describe()
+            snapshot.put(f"/api/sports/{sid}", info)
+            comps = [c.get("id") for c in (info.get("competitions") or []) if c.get("id")] or [None]
+            for comp in comps:
+                rows = sport.fixtures_public(comp, 16)
+                key = snapshot.key_for(f"/api/sports/{sid}/fixtures", f"competition={comp}&days=16" if comp else "days=16")
+                snapshot.put(key, rows)
+        except Exception as exc:  # noqa: BLE001
+            log.info("prewarm %s failed: %s", sid, exc)
+
+
 def _background_cycle(hub: Hub) -> None:
+    try:
+        _prewarm_snapshot(hub)
+    except Exception:  # noqa: BLE001
+        log.exception("snapshot prewarm failed")
     try:
         from app.integrations import api_football, odds_api
 

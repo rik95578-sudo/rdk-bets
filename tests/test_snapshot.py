@@ -73,3 +73,21 @@ def test_live_event_parsing():
     assert row["score_home"] == "2" and row["state"] == "in" and row["league"] == "700"
     ev["competitions"][0]["status"]["type"]["state"] = "pre"
     assert live._event("football", ev) is None
+
+
+def test_prewarm_puts_fixture_lists(monkeypatch):
+    from app.main import _prewarm_snapshot
+
+    class Sport:
+        def describe(self):
+            return {"id": "football", "competitions": [{"id": "E0"}, {"id": "SP1"}]}
+
+        def fixtures_public(self, comp, days):
+            return [{"id": f"{comp}-1"}]
+
+    class H:
+        def snapshot(self):
+            return {"football": Sport()}
+    _prewarm_snapshot(H())
+    assert snapshot.get("/api/sports/football/fixtures?competition=E0&days=16")[1] == '[{"id": "E0-1"}]'
+    assert snapshot.get("/api/sports/football")

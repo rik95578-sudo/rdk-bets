@@ -116,5 +116,6 @@ class Health(BaseModel):
     status: str
     app: str
     data_loaded: bool
+    serving_snapshot: bool = False
     loaded_at: str | None = None
     sports: list[dict[str, Any]] = Field(default_factory=list)

@@ -69,7 +69,7 @@ async function api(path, attempt = 0) {
     window.location.replace("/");
     throw new Error("Private");
   }
-  if (response.status === 503 && attempt < 60) {
+  if (response.status === 503 && attempt < 400) {
     // The server is still loading fresh data: keep what's on screen and retry quietly.
     setUpdating(true);
     await sleep(6000);
