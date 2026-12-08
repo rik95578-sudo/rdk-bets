@@ -1,8 +1,9 @@
-const CACHE = "rdk-bets-shell-v4";
+const CACHE = "rdk-bets-shell-v5";
 const SHELL = [
   "/offline.html",
-  "/static/css/app.css",
-  "/static/js/app.js",
+  "/static/css/app.css?v=5",
+  "/static/js/app.js?v=5",
+  "/static/js/pro.js?v=5",
   "/static/fonts/inter-latin-400-normal.woff2",
   "/static/fonts/inter-latin-600-normal.woff2",
   "/static/fonts/inter-latin-700-normal.woff2",
@@ -62,4 +63,29 @@ self.addEventListener("fetch", (event) => {
       return response;
     }))
   );
+});
+
+// Web Push (iOS 16.4+ Home Screen apps, Android, desktop).
+self.addEventListener("push", (event) => {
+  let data = {};
+  try { data = event.data ? event.data.json() : {}; } catch (error) { data = { body: event.data ? event.data.text() : "" }; }
+  const title = data.title || "RDK BETS";
+  event.waitUntil(self.registration.showNotification(title, {
+    body: (data.body || "New high-confidence picks.") + " Not a guarantee.",
+    icon: "/static/icons/icon-192.png",
+    badge: "/static/icons/icon-192.png",
+    tag: data.fixture_id || "rdk-bets",
+    data: { url: "/?tab=god" },
+  }));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const target = (event.notification.data && event.notification.data.url) || "/";
+  event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
+    for (const client of list) {
+      if ("focus" in client) { client.navigate(target).catch(() => {}); return client.focus(); }
+    }
+    return self.clients.openWindow(target);
+  }));
 });

@@ -51,6 +51,12 @@ class Hub:
             self.loaded = True
             self.loaded_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         log.info("all sports loaded")
+        try:
+            from app.rdk_ai.runtime import RDK
+
+            RDK.build(sports)
+        except Exception:  # noqa: BLE001
+            log.exception("RDK AI build failed; base models still serve")
 
     def snapshot(self) -> dict[str, object]:
         with self._lock:

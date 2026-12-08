@@ -222,3 +222,15 @@ Nobody can reliably call an exact football score. The useful output is the shape
 Ratings do not know injuries, suspensions, rotation, weather, travel or motivation. Football clubs promoted this season have a short sample and shrink toward the league average. Cross-league club matches are a prior, not a fitted model. Tennis set scores ignore momentum. NHL one-goal scorelines are a bit inflated by shootouts. Boxing probabilities ignore opponent quality.
 
 If a sport fails to load, `/health` still returns `ok` and that sport is marked unavailable. The others keep serving.
+
+## GOD MODE, RDK AI and pro tools
+
+High-confidence picks, not guarantees. In out-of-sample testing roughly 1 in 4 or 5 picks at 70%+ still lost.
+
+- **GOD MODE** (`/api/godmode?threshold=0.7`): every sport, next 7 days, picks at or above the slider (60–90%). Covers match winner, double chance, over/under 1.5 and 2.5, BTTS, and Elo/RDK AI winners in other sports. Each pick shows probability, fair odds, bookmaker and best odds, edge and a quarter-Kelly stake.
+- **RDK AI**: a scikit-learn HistGradientBoosting model calibrated with isotonic regression, one per sport. Features are Elo, form, home/away, rest, shots on target (football) and odds-implied probabilities. It is ensembled 70/30 with Dixon-Coles plus market (football) or Elo (other sports). Models are in `app/rdk_ai/models/` and retrained with `python scripts/train_models.py`. The script downloads free data and keeps raw CSVs out of the repo. Backtest numbers are in `data/rdk_ai_stats.json`.
+- **Tools**: value finder, odds-movement tracker (snapshots every 30 minutes), accuracy tracker with CLV, bankroll tracker (stored only on the phone), acca builder, Kelly calculator, match centre (form, H2H, corners and cards) and a 10,000-run simulator.
+- **Ask RDK AI**: answers from live predictions. It uses the free Pollinations text endpoint when that is reachable, with a rule-based fallback. Call mode uses the browser's speech recognition and speech synthesis; where speech recognition isn't available, use keyboard dictation.
+- **Push alerts**: set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` as environment variables (never commit them). On iPhone, push works only from the Home Screen app on iOS 16.4+. Alerts also show as an in-app badge.
+
+Render's free plan has a temporary disk. The pick log, odds history and push subscriptions reset on every redeploy or restart, and the app re-subscribes for push each time it opens.

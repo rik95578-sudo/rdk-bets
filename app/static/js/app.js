@@ -116,7 +116,16 @@ function pretty(day) {
   return new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" }).format(parsed);
 }
 
+function isProTab() {
+  return Boolean(window.RDKPro && window.RDKPro.tabs.includes(state.tab));
+}
+
 function renderSports() {
+  if (isProTab()) {
+    sportsEl.innerHTML = "";
+    compEl.innerHTML = "";
+    return;
+  }
   sportsEl.innerHTML = state.sports.map((sport) => `
     <button type="button" class="chip" role="tab" data-sport="${esc(sport.id)}" aria-pressed="${sport.id === state.sport}">
       ${esc(sport.name)}
@@ -259,6 +268,7 @@ function renderPrediction(prediction) {
       <ul class="factors">${factors}</ul>
       <p class="muted">${esc(prediction.analysis?.confidence_note || "")}</p>
       ${warnings}
+      ${window.RDKPro ? window.RDKPro.extraPlaceholder(prediction) : ""}
       <p class="muted">${esc(prediction.disclaimer || "Probabilities, not guarantees.")}</p>
       <p class="muted">Model: ${esc(prediction.model)}${prediction.data_through ? ` · data through ${esc(prediction.data_through)}` : ""}</p>
     </article>`;
@@ -289,10 +299,20 @@ function pageDisclaimer() {
 }
 
 function render() {
+  renderInner();
+  if (window.RDKPro) window.RDKPro.hydrate(main);
+}
+
+function renderInner() {
   document.querySelectorAll(".tab").forEach((button) => {
     button.classList.toggle("is-on", button.dataset.tab === state.tab);
   });
   renderSports();
+  if (isProTab()) {
+    main.classList.remove("with-detail");
+    main.innerHTML = `${window.RDKPro.render(state.tab)}${pageDisclaimer()}`;
+    return;
+  }
   if (state.tab === "about") {
     main.classList.remove("with-detail");
     main.innerHTML = `${renderAbout()}${pageDisclaimer()}`;
@@ -507,6 +527,22 @@ document.body.addEventListener("input", (event) => {
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register(`${BASE}/sw.js`).catch(() => {});
+}
+
+window.RDKApp = {
+  render,
+  about: renderAbout,
+  openFixture(sport, id) {
+    state.sport = sport;
+    state.competition = null;
+    state.tab = "fixtures";
+    openFixture(id);
+  },
+};
+
+if (location.hash === "#god" || new URLSearchParams(location.search).get("tab")) {
+  const wanted = (new URLSearchParams(location.search).get("tab") || location.hash.slice(1));
+  if (["god", "tools", "ai", "predict", "fixtures"].includes(wanted)) state.tab = wanted;
 }
 
 loadSports();

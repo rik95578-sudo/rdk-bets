@@ -1,0 +1,253 @@
+{
+ "sports": {
+  "football": {
+   "data": {
+    "leagues": 38,
+    "matches": 190766,
+    "first": "2010-07-30",
+    "last": "2026-12-07"
+   },
+   "report": {
+    "train_n": 169695,
+    "test_n": 17445,
+    "test_from": "2025-07-01",
+    "result": {
+     "n": 17445,
+     "accuracy": 0.5021,
+     "log_loss": 1.0116,
+     "picks_70": 1064,
+     "hit_rate_70": 0.7707,
+     "ece": 0.0081
+    },
+    "market_baseline_result": {
+     "n": 10693,
+     "accuracy": 0.5108,
+     "log_loss": 0.9991,
+     "picks_70": 645,
+     "hit_rate_70": 0.8062,
+     "ece": 0.0168
+    },
+    "rdk_ai_result_on_priced": {
+     "n": 10693,
+     "accuracy": 0.5095,
+     "log_loss": 1.0003,
+     "picks_70": 823,
+     "hit_rate_70": 0.7886,
+     "ece": 0.0079
+    },
+    "double_chance_70": {
+     "picks": 27621,
+     "hits": 21253,
+     "hit_rate": 0.7695
+    },
+    "result_70_betting": {
+     "bets": 823,
+     "roi_avg_odds": -0.0102,
+     "roi_best_odds": 0.0161,
+     "mean_clv": -0.0016,
+     "clv_n": 823
+    },
+    "value_5pct_best_odds": {
+     "bets": 10063,
+     "roi": -0.0525
+    },
+    "result_without_odds": {
+     "n": 17445,
+     "accuracy": 0.4898,
+     "log_loss": 1.0256,
+     "picks_70": 556,
+     "hit_rate_70": 0.7518,
+     "ece": 0.0109
+    },
+    "over25": {
+     "n": 17445,
+     "accuracy": 0.5732,
+     "log_loss": 0.677,
+     "picks_70": 188,
+     "hit_rate_70": 0.7766,
+     "ece": 0.0061,
+     "either_side_70": {
+      "picks": 188,
+      "hits": 146,
+      "hit_rate": 0.7766
+     }
+    },
+    "over15": {
+     "n": 17445,
+     "accuracy": 0.7686,
+     "log_loss": 0.5311,
+     "picks_70": 14650,
+     "hit_rate_70": 0.7871,
+     "ece": 0.0063,
+     "either_side_70": {
+      "picks": 14650,
+      "hits": 11531,
+      "hit_rate": 0.7871
+     }
+    },
+    "btts": {
+     "n": 17445,
+     "accuracy": 0.5645,
+     "log_loss": 0.6826,
+     "picks_70": 67,
+     "hit_rate_70": 0.7164,
+     "ece": 0.0139,
+     "either_side_70": {
+      "picks": 67,
+      "hits": 48,
+      "hit_rate": 0.7164
+     }
+    }
+   },
+   "model_kb": 3234
+  },
+  "basketball": {
+   "data": {
+    "matches": 23660,
+    "first": "2009-10-01",
+    "last": "2026-12-07"
+   },
+   "report": {
+    "train_n": 19818,
+    "test_n": 1807,
+    "test_from": "2025-10-01",
+    "rdk_ai": {
+     "n": 1807,
+     "accuracy": 0.6547,
+     "log_loss": 0.6209,
+     "picks_70": 464,
+     "hit_rate_70": 0.806,
+     "ece": 0.0251
+    },
+    "elo_baseline": {
+     "n": 1807,
+     "accuracy": 0.6657,
+     "log_loss": 0.6214,
+     "picks_70": 808,
+     "hit_rate_70": 0.7587,
+     "ece": 0.0324
+    }
+   },
+   "model_kb": 261
+  },
+  "american_football": {
+   "data": {
+    "matches": 4556,
+    "first": "2010-09-09",
+    "last": "2026-12-07"
+   },
+   "report": {
+    "train_n": 3838,
+    "test_n": 478,
+    "test_from": "2025-08-01",
+    "rdk_ai": {
+     "n": 478,
+     "accuracy": 0.6506,
+     "log_loss": 0.6113,
+     "picks_70": 191,
+     "hit_rate_70": 0.7801,
+     "ece": 0.0215
+    },
+    "elo_baseline": {
+     "n": 478,
+     "accuracy": 0.6464,
+     "log_loss": 0.6283,
+     "picks_70": 209,
+     "hit_rate_70": 0.7464,
+     "ece": 0.0402
+    }
+   },
+   "model_kb": 184
+  },
+  "ice_hockey": {
+   "data": {
+    "matches": 22381,
+    "first": "2009-10-01",
+    "last": "2026-12-07"
+   },
+   "report": {
+    "train_n": 18619,
+    "test_n": 1879,
+    "test_from": "2025-09-01",
+    "rdk_ai": {
+     "n": 1879,
+     "accuracy": 0.5551,
+     "log_loss": 0.6832,
+     "picks_70": 55,
+     "hit_rate_70": 0.6545,
+     "ece": 0.0144
+    },
+    "elo_baseline": {
+     "n": 1879,
+     "accuracy": 0.5561,
+     "log_loss": 0.6847,
+     "picks_70": 117,
+     "hit_rate_70": 0.6581,
+     "ece": 0.03
+    }
+   },
+   "model_kb": 202
+  },
+  "baseball": {
+   "data": {
+    "matches": 37343,
+    "first": "2010-04-04",
+    "last": "2025-09-28"
+   },
+   "report": {
+    "train_n": 32483,
+    "test_n": 2430,
+    "test_from": "2025-03-01",
+    "rdk_ai": {
+     "n": 2430,
+     "accuracy": 0.5588,
+     "log_loss": 0.6796,
+     "picks_70": 24,
+     "hit_rate_70": 0.8333,
+     "ece": 0.0055
+    },
+    "elo_baseline": {
+     "n": 2430,
+     "accuracy": 0.5588,
+     "log_loss": 0.6803,
+     "picks_70": 19,
+     "hit_rate_70": 0.8421,
+     "ece": 0.0055
+    }
+   },
+   "model_kb": 158
+  },
+  "tennis": {
+   "data": {
+    "matches": 90888,
+    "first": "2010-01-03",
+    "last": "2026-05-25"
+   },
+   "report": {
+    "train_n": 76779,
+    "test_n": 8298,
+    "test_from": "2025-01-01",
+    "rdk_ai": {
+     "n": 8298,
+     "accuracy": 0.6464,
+     "log_loss": 0.6273,
+     "picks_70": 2812,
+     "hit_rate_70": 0.7674,
+     "ece": 0.0184
+    },
+    "elo_baseline": {
+     "n": 8298,
+     "accuracy": 0.6385,
+     "log_loss": 0.63,
+     "picks_70": 2157,
+     "hit_rate_70": 0.7789,
+     "ece": 0.0086
+    }
+   },
+   "model_kb": 376
+  }
+ },
+ "generated": "2026-12-08T17:05:05Z",
+ "total_matches": 369594,
+ "boxing": "Not trained: full fight-record databases (BoxRec) need a login and forbid scraping."
+}

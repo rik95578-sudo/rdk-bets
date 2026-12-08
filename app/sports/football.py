@@ -198,6 +198,35 @@ def _odds(row: dict) -> tuple[float, float, float] | None:
     return None
 
 
+def _ou_odds(row: dict) -> tuple[float, float] | None:
+    for over, under in (("Avg>2.5", "Avg<2.5"), ("B365>2.5", "B365<2.5"), ("P>2.5", "P<2.5")):
+        try:
+            values = (float(row[over]), float(row[under]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if all(v > 1.01 for v in values):
+            return values
+    return None
+
+
+def _close_odds(row: dict) -> tuple[float, float, float] | None:
+    for cols in (("AvgCH", "AvgCD", "AvgCA"), ("PSCH", "PSCD", "PSCA"), ("B365CH", "B365CD", "B365CA")):
+        try:
+            values = tuple(float(row[c]) for c in cols)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if all(v > 1.01 for v in values):
+            return values
+    return None
+
+
+def _num(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _decode(raw: bytes) -> str:
     for encoding in ("utf-8-sig", "latin-1"):
         try:
@@ -219,6 +248,8 @@ class Football:
         self.fixtures: list[Fixture] = []
         self.index = NameIndex(ALIASES)
         self.by_id: dict[str, Fixture] = {}
+        self.fixture_ou: dict[tuple[str, str, str], tuple[float, float]] = {}
+        self.fixture_best: dict[tuple[str, str, str], dict] = {}
         self.clubelo = ClubElo()
         self.europe_note: str | None = None
         self.available = True
@@ -269,6 +300,16 @@ class Football:
                                 "hg": hg,
                                 "ag": ag,
                                 "odds": _odds(row),
+                                "ou": _ou_odds(row),
+                                "hst": _num(row.get("HST")),
+                                "ast": _num(row.get("AST")),
+                                "hc": _num(row.get("HC")),
+                                "ac": _num(row.get("AC")),
+                                "hy": _num(row.get("HY")),
+                                "ay": _num(row.get("AY")),
+                                "hr": _num(row.get("HR")),
+                                "ar": _num(row.get("AR")),
+                                "close": _close_odds(row),
                             }
                         )
         if len(matches) < 100:
@@ -373,6 +414,8 @@ class Football:
                         odds=odds,
                         home_key=home_row.key,
                         away_key=away_row.key,
+                        extra={"ou": self.fixture_ou.get((day, home_row.key, away_row.key)),
+                               "best": self.fixture_best.get((day, home_row.key, away_row.key)) or {}},
                     )
                     fixtures.append(fixture)
         self._load_europe(fixtures, seen)
@@ -493,7 +536,19 @@ class Football:
             if played is None or prices is None:
                 continue
             home, away = row.get("HomeTeam", ""), row.get("AwayTeam", "")
-            found[(played.isoformat(), self.index.key_of(home), self.index.key_of(away))] = prices
+            key = (played.isoformat(), self.index.key_of(home), self.index.key_of(away))
+            found[key] = prices
+            ou = _ou_odds(row)
+            if ou:
+                self.fixture_ou[key] = ou
+            best = {}
+            for label, col in (("home", "MaxH"), ("draw", "MaxD"), ("away", "MaxA"), ("over25", "Max>2.5"), ("under25", "Max<2.5"),
+                               ("home_avg", "AvgH"), ("draw_avg", "AvgD"), ("away_avg", "AvgA"), ("over25_avg", "Avg>2.5"), ("under25_avg", "Avg<2.5")):
+                value = _num(row.get(col))
+                if value and value > 1.01:
+                    best[label] = value
+            if best:
+                self.fixture_best[key] = best
         return found
 
     def describe(self) -> dict:

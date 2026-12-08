@@ -14,7 +14,11 @@ from app import __version__
 from app.access import Gate, enforce, install_log_redaction, launch_start_url, resolve_access_hash
 from app.config import settings
 from app.errors import PredictError
+from app import push
+from app.chat import answer as chat_answer
+from app.godmode import candidates, god_mode, log_picks, match_centre, odds_moves, settle, simulate, snapshot_odds, tracker, value_bets
 from app.hub import Hub
+from app.rdk_ai.runtime import RDK
 from app.schema import FixtureOut, Health, Prediction, SportInfo
 from app.web import render_index
 
@@ -73,13 +77,30 @@ def create_app(
                     log.exception("initial data load failed; retrying on the next refresh")
                 await hub.refresh_loop()
 
+            async def _watch() -> None:
+                # Odds snapshots, pick settlement and alerts every 30 minutes.
+                import time as _time
+
+                last = 0.0
+                while True:
+                    await asyncio.sleep(30)
+                    if not hub.loaded or _time.time() - last < 1800:
+                        continue
+                    last = _time.time()
+                    try:
+                        await asyncio.to_thread(_background_cycle, hub)
+                    except Exception:
+                        log.exception("background cycle failed")
+
             app.state.refresh = asyncio.create_task(_warm())
+            app.state.watch = asyncio.create_task(_watch())
         else:
             hub.loaded = True
         yield
-        task = getattr(app.state, "refresh", None)
-        if task:
-            task.cancel()
+        for name in ("refresh", "watch"):
+            task = getattr(app.state, name, None)
+            if task:
+                task.cancel()
 
     app = FastAPI(
         title=settings.app_name,
@@ -219,6 +240,72 @@ def create_app(
     def predict_fixture(sport_id: str, fixture_id: str) -> dict:
         return _predict(hub, sport_id, fixture_id=fixture_id)
 
+    @app.get("/api/godmode")
+    def godmode_route(threshold: float = Query(0.70, ge=0.5, le=0.95), days: int = Query(7, ge=1, le=14)) -> dict:
+        _ready(hub)
+        out = god_mode(hub, threshold, days)
+        out["ai"] = {"total_matches": RDK.summary()["total_matches"], "live_sports": sorted(RDK.states)}
+        return out
+
+    @app.get("/api/value")
+    def value_route(min_edge: float = Query(0.03, ge=0.0, le=1.0)) -> dict:
+        _ready(hub)
+        return value_bets(hub, min_edge)
+
+    @app.get("/api/odds/moves")
+    def odds_route() -> dict:
+        return odds_moves()
+
+    @app.get("/api/tracker")
+    def tracker_route() -> dict:
+        return tracker(hub)
+
+    @app.get("/api/ai/summary")
+    def ai_summary() -> dict:
+        return RDK.summary()
+
+    @app.get("/api/match/{sport_id}/centre")
+    def match_centre_route(sport_id: str, home: str, away: str) -> dict:
+        _ready(hub)
+        return match_centre(hub, sport_id, home, away)
+
+    @app.get("/api/simulate")
+    def simulate_route(sport: str, fixture_id: str | None = None, home: str | None = None, away: str | None = None,
+                       competition: str | None = None, sims: int = Query(10000, ge=1000, le=20000)) -> dict:
+        pred = _predict(hub, sport, home=home, away=away, competition=competition, fixture_id=fixture_id)
+        return {"home": pred["home"], "away": pred["away"], **simulate(pred, sims)}
+
+    @app.post("/api/chat")
+    async def chat_route(request: Request) -> dict:
+        body = await request.json()
+        message = str(body.get("message", ""))[:500]
+        if not hub.loaded:
+            return {"answer": "I'm still loading the sports data. Give me a minute and ask again.", "source": "rules", "data": {}}
+        import asyncio
+
+        return await asyncio.to_thread(chat_answer, hub, message, body.get("history") or [], body.get("context") or {},
+                                       bool(body.get("llm", True)))
+
+    @app.get("/api/push/key")
+    def push_key() -> dict:
+        return {"enabled": push.enabled(), "key": push.public_key()}
+
+    @app.post("/api/push/subscribe")
+    async def push_subscribe(request: Request) -> dict:
+        try:
+            count = push.subscribe(await request.json())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "subscribers": count}
+
+    @app.post("/api/push/test")
+    def push_test() -> dict:
+        return {"sent": push.broadcast({"title": "RDK BETS", "body": "Alerts are on. High-confidence picks, not guarantees.", "fixture_id": None})}
+
+    @app.get("/api/alerts")
+    def alerts_route() -> dict:
+        return {"alerts": push.recent_alerts(), "push_enabled": push.enabled()}
+
     @app.post("/api/refresh")
     def refresh() -> dict:
         if hub._refreshing:
@@ -229,6 +316,19 @@ def create_app(
         return {"status": "started"}
 
     return app
+
+
+def _ready(hub: Hub) -> None:
+    if not hub.loaded:
+        raise HTTPException(status_code=503, detail="Warming up: loading free sports data. Try again in a minute.", headers={"Retry-After": "30"})
+
+
+def _background_cycle(hub: Hub) -> None:
+    snapshot_odds(hub)
+    cands = candidates(hub, force=True)
+    log_picks([c for c in cands if c["probability"] >= 0.70 and c["key"] != "draw"])
+    settle(hub)
+    push.check_alerts(cands)
 
 
 def _sport(hub: Hub, sport_id: str):

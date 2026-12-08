@@ -97,7 +97,7 @@ class PointsSport:
 
     def load(self) -> None:
         try:
-            games = self._games()
+            games = self._dedupe(self._games())
             played = [g for g in games if g.hs is not None]
             if len(played) < 50:
                 raise RuntimeError(f"not enough {self.name} results")
@@ -120,6 +120,21 @@ class PointsSport:
 
     def _games(self) -> list[ScoredGame]:
         raise NotImplementedError
+
+    @staticmethod
+    def _dedupe(games: list[ScoredGame]) -> list[ScoredGame]:
+        """Season files overlap (regular season + full schedule), so one game can
+        appear twice. Keep one row per date and pairing, preferring a scored one."""
+        best: dict[tuple, ScoredGame] = {}
+        order: list[tuple] = []
+        for g in games:
+            key = (str(g.date)[:10], g.home_key, g.away_key)
+            if key not in best:
+                best[key] = g
+                order.append(key)
+            elif best[key].hs is None and g.hs is not None:
+                best[key] = g
+        return [best[k] for k in order]
 
     def _build_fixtures(self) -> None:
         today = date.today().isoformat()

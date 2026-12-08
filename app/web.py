@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from app.config import settings
 
+ASSET_V = "5"  # bump with sw.js CACHE when static files change
+
 
 def render_index(splashes: list[tuple[int, int, int, int, int]]) -> str:
     prefix = settings.public_prefix
@@ -38,7 +40,7 @@ def render_index(splashes: list[tuple[int, int, int, int, int]]) -> str:
 <link rel="icon" href="{prefix}/static/icons/icon-32.png" sizes="32x32" type="image/png">
 <link rel="apple-touch-icon" href="{prefix}/static/icons/apple-touch-icon.png">
 {splash_html}
-<link rel="stylesheet" href="{prefix}/static/css/app.css">
+<link rel="stylesheet" href="{prefix}/static/css/app.css?v={ASSET_V}">
 </head>
 <body>
 <div class="safe-top" aria-hidden="true"></div>
@@ -64,12 +66,21 @@ def render_index(splashes: list[tuple[int, int, int, int, int]]) -> str:
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9M12 19V5M19 19v-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
     Predict
   </button>
-  <button type="button" data-tab="about" class="tab">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 11v5M12 8h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-    About
+  <button type="button" data-tab="god" class="tab tab-god">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z" fill="currentColor"/></svg>
+    GOD MODE
+  </button>
+  <button type="button" data-tab="tools" class="tab">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+    Tools
+  </button>
+  <button type="button" data-tab="ai" class="tab">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v10H9l-4 4V5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M9 10h.01M12 10h.01M15 10h.01" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+    RDK AI
   </button>
 </nav>
-<script src="{prefix}/static/js/app.js" defer></script>
+<script src="{prefix}/static/js/pro.js?v={ASSET_V}" defer></script>
+<script src="{prefix}/static/js/app.js?v={ASSET_V}" defer></script>
 </body>
 </html>
 """
