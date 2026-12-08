@@ -103,6 +103,7 @@
       S.god = g; S.ai = ai;
     } catch (e) { S.godError = e.message; }
     S.godLoading = false; rerender();
+    if (S.god?.building) { clearTimeout(S.godTimer); S.godTimer = setTimeout(() => { if (window.RDKApp && document.querySelector(".gm-hero")) loadGod(); }, 15000); }
   }
   function aiStats() {
     const ai = S.ai;
@@ -127,6 +128,7 @@
     const picks = (S.god?.picks || []).filter((p) => S.market === "all" || p.market === S.market);
     const body = S.godLoading ? `<div class="skel"></div><div class="skel"></div>`
       : S.godError ? `<section class="card error-box"><p class="warn">${esc(S.godError)}</p><button class="btn" type="button" data-gm-reload>Try again</button></section>`
+      : (!picks.length && S.god?.building) ? `<section class="card empty"><h3>Crunching this week's fixtures…</h3><p class="muted">The first run after a restart takes a minute or two on the free server. This refreshes by itself.</p></section>`
       : picks.length ? picks.slice(0, 80).map((p) => pickCard(p)).join("")
       : `<section class="card empty"><h3>No picks at ${S.threshold}%+ right now</h3><p class="muted">Lower the slider or check back after the next data refresh.</p></section>`;
     return `<section class="gm-hero">
@@ -230,7 +232,7 @@
       <p class="muted">Edge = probability × best odds − 1. A positive edge is the model disagreeing with the market, and the market is usually right. In testing, betting every 5%+ edge at best odds returned about −5%, so treat these as leads, not money.</p>
       <label class="gm-slider"><span>Minimum edge <b id="edge-th">${S.minEdge}%</b></span><input type="range" min="0" max="20" step="1" value="${S.minEdge}" id="min-edge"></label>
     </section>
-    ${v.loading ? `<div class="skel"></div>` : v.error ? `<p class="warn">${esc(v.error)}</p>` : rows.length ? rows.map((p) => pickCard(p)).join("") : `<section class="card empty"><p class="muted">No bets at ${S.minEdge}%+ edge right now.</p></section>`}
+    ${v.loading ? `<div class="skel"></div>` : v.error ? `<p class="warn">${esc(v.error)}</p>` : (!rows.length && v.building) ? `<section class="card empty"><p class="muted">Crunching this week's prices… open this again in a minute.</p></section>` : rows.length ? rows.map((p) => pickCard(p)).join("") : `<section class="card empty"><p class="muted">No bets at ${S.minEdge}%+ edge right now.</p></section>`}
     ${v.note ? `<p class="muted">${esc(v.note)}</p>` : ""}`;
   }
   function renderMoves() {

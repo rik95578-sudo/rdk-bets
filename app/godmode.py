@@ -24,6 +24,7 @@ UTC = timezone.utc
 CACHE_SECONDS = 1900  # the background cycle refreshes every 30 minutes
 _lock = threading.Lock()
 _cache: dict = {"at": 0.0, "candidates": []}
+_build_lock = threading.Lock()
 
 
 # ------------------------------------------------------------------ helpers
@@ -199,10 +200,34 @@ MAX_EDGE = 0.5
 SKIP_SPORTS = {"boxing", "mma", "ufc"}
 
 
-def candidates(hub, days: int = 7, force: bool = False) -> list[dict]:
+def building() -> bool:
+    return _build_lock.locked()
+
+
+def candidates(hub, days: int = 7, force: bool = False, wait: bool = True) -> list[dict]:
+    """All priced selections for the next `days`.
+
+    Building them predicts every fixture, which takes minutes on a small free
+    instance, so requests pass wait=False: they get the last list at once and,
+    if it is stale or missing, a rebuild starts in the background.
+    """
     with _lock:
-        if not force and _cache["candidates"] and time.time() - _cache["at"] < CACHE_SECONDS:
+        fresh = _cache["candidates"] and time.time() - _cache["at"] < CACHE_SECONDS
+        if not force and fresh:
             return _cache["candidates"]
+        cached = _cache["candidates"]
+    if not wait:
+        if not building():
+            threading.Thread(target=candidates, args=(hub, days, True, True), daemon=True).start()
+        return cached
+    with _build_lock:
+        with _lock:
+            if not force and _cache["candidates"] and time.time() - _cache["at"] < CACHE_SECONDS:
+                return _cache["candidates"]
+        return _build(hub, days)
+
+
+def _build(hub, days: int) -> list[dict]:
     now = _now()
     horizon = now + timedelta(days=days)
     found: list[dict] = []
@@ -212,13 +237,15 @@ def candidates(hub, days: int = 7, force: bool = False) -> list[dict]:
         if sport.id in SKIP_SPORTS or getattr(sport, "sport_key", "") in SKIP_SPORTS:
             continue
         sport_started = time.time()
-        for fixture in list(getattr(sport, "fixtures", []) or [])[:150]:
-            if time.time() - sport_started > 25:
-                log.info("god mode: time budget hit for %s", sport.id)
+        predicted = 0
+        for fixture in list(getattr(sport, "fixtures", []) or []):
+            if time.time() - sport_started > 300 or predicted >= 300:
+                log.info("god mode: budget hit for %s after %s fixtures", sport.id, predicted)
                 break
             start = _parse_start(fixture.start_time)
             if start is None or start < now - timedelta(minutes=5) or start > horizon:
                 continue
+            predicted += 1
             try:
                 pred = sport.predict(fixture_id=fixture.id)
             except Exception:  # noqa: BLE001
@@ -230,6 +257,7 @@ def candidates(hub, days: int = 7, force: bool = False) -> list[dict]:
                     found.extend(_other_candidates(sport, fixture, pred, start))
             except Exception as exc:  # noqa: BLE001
                 log.info("candidate build failed for %s: %s", fixture.id, exc)
+        log.info("god mode: %s candidates built in %.1fs", sport.id, time.time() - sport_started)
     found.sort(key=lambda c: -c["probability"])
     with _lock:
         _cache["candidates"] = found
@@ -239,20 +267,22 @@ def candidates(hub, days: int = 7, force: bool = False) -> list[dict]:
 
 def god_mode(hub, threshold: float = 0.70, days: int = 7) -> dict:
     threshold = min(max(threshold, 0.60), 0.90)
-    picks = [c for c in candidates(hub, days) if c["probability"] >= threshold and c["key"] != "draw"]
+    cands = candidates(hub, days, wait=False)
+    picks = [c for c in cands if c["probability"] >= threshold and c["key"] != "draw"]
     # One pick per fixture and market family keeps the list readable: keep the
     # strongest selection, e.g. "Over 1.5" rather than also "1X" for the same game.
     log_picks(picks)
-    return {"threshold": threshold, "count": len(picks), "picks": picks[:200], "generated": _now().isoformat()}
+    return {"threshold": threshold, "count": len(picks), "picks": picks[:200], "generated": _now().isoformat(),
+            "building": building(), "built_at": _cache["at"] or None}
 
 
 def value_bets(hub, min_edge: float = 0.03, days: int = 7) -> dict:
     # Edges above 50% almost always mean a stale or mis-keyed price, not a real
     # opportunity, so they are left out rather than shown as "value".
-    rows = [c for c in candidates(hub, days)
+    rows = [c for c in candidates(hub, days, wait=False)
             if c["edge"] is not None and min_edge <= c["edge"] <= MAX_EDGE and c["probability"] >= 0.2]
     rows.sort(key=lambda c: -c["edge"])
-    return {"min_edge": min_edge, "count": len(rows), "bets": rows[:150],
+    return {"min_edge": min_edge, "count": len(rows), "bets": rows[:150], "building": building(),
             "note": "Edge = model probability x best available price - 1. Football prices are football-data.co.uk averages and best prices; US sports use ESPN moneylines."}
 
 

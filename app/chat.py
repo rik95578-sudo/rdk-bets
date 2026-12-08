@@ -12,7 +12,7 @@ import re
 
 import httpx
 
-from app.godmode import candidates, god_mode
+from app.godmode import building, candidates, god_mode
 from app.rdk_ai.runtime import RDK
 
 log = logging.getLogger("rdk.chat")
@@ -93,6 +93,8 @@ def rule_answer(hub, message: str, context: dict | None = None) -> tuple[str, di
             picks = [p for p in picks if (p.get("start_time") or "")[:10] == today] or picks
         picks = picks[:5]
         data["picks"] = picks
+        if not picks and building():
+            return "I'm still working through this week's fixtures after a restart. Ask again in a minute or two.", data
         if not picks:
             return f"I can't see any picks at {_pct(threshold)} or higher in the next week right now. Try a lower threshold in God Mode.", data
         lines = [f"{i + 1}. {p['selection']} — {p['home']} v {p['away']} ({_pct(p['probability'])}, {p['market']})" for i, p in enumerate(picks)]
@@ -103,7 +105,7 @@ def rule_answer(hub, message: str, context: dict | None = None) -> tuple[str, di
         data["prediction"] = pred
         return "Here's the reasoning: " + _describe(pred), data
     if re.search(r"\b(value|edge)\b", low):
-        rows = [c for c in candidates(hub) if c.get("edge") and c["edge"] >= 0.05][:5]
+        rows = [c for c in candidates(hub, wait=False) if c.get("edge") and c["edge"] >= 0.05][:5]
         data["value"] = rows
         if not rows:
             return "No value bets with a 5%+ edge right now. Prices move, so check the Value tab later.", data
