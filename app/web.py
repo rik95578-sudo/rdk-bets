@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from app.config import settings
 
-ASSET_V = "5"  # bump with sw.js CACHE when static files change
+ASSET_V = "6"  # bump with sw.js CACHE when static files change
 
 
 def render_index(splashes: list[tuple[int, int, int, int, int]]) -> str:
@@ -52,6 +52,7 @@ def render_index(splashes: list[tuple[int, int, int, int, int]]) -> str:
       <p class="promise">Probabilities, not guarantees</p>
     </div>
   </div>
+  <span class="upd" role="status" aria-live="polite"><i></i>updating…</span>
 </header>
 <div class="sports" id="sports" role="tablist" aria-label="Sports"></div>
 <div class="comp-wrap" id="comp-wrap"></div>

@@ -1,0 +1,24 @@
+name: keep-alive
+# Render's free plan sleeps after 15 idle minutes. This pings a tiny public endpoint
+# every 5 minutes (GitHub may run it late; the app also pings itself every 4 minutes
+# while awake). No secrets are used: /healthz is public and returns no data.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping
+        run: |
+          for i in 1 2 3; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 https://rdk-bets.onrender.com/healthz || true)
+            echo "attempt $i: HTTP $code"
+            if [ "$code" = "200" ] || [ "$code" = "401" ]; then exit 0; fi
+            sleep 20
+          done
+          echo "service did not answer (it may still be waking up)"

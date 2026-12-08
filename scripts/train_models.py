@@ -41,6 +41,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from app.rdk_ai.features import FOOTBALL_FEATURES, GENERIC_FEATURES, TeamState  # noqa: E402
 
@@ -134,6 +135,10 @@ def football_games(raw_dir: Path) -> tuple[list[dict], dict]:
                         continue
                     leagues.add(code)
                     games.append({"date": when, "league": code, "home": home, "away": away, "hs": hg, "as": ag,
+                                  "season": season, "referee": (row.get("Referee") or "").strip(),
+                                  "hthg": _f(row.get("HTHG")), "htag": _f(row.get("HTAG")),
+                                  "hc": _f(row.get("HC")), "ac": _f(row.get("AC")), "hy": _f(row.get("HY")), "ay": _f(row.get("AY")),
+                                  "hr": _f(row.get("HR")), "ar": _f(row.get("AR")), "time": (row.get("Time") or "").strip(),
                                   "hst": _f(row.get("HST")), "ast": _f(row.get("AST")),
                                   "odds": _odds3(row, ODDS_1X2), "ou": _odds2(row, ODDS_OU),
                                   "close": _odds3(row, CLOSE_1X2), "max": _odds3(row, [("MaxH", "MaxD", "MaxA"), ("BbMxH", "BbMxD", "BbMxA")])})
@@ -149,7 +154,7 @@ def football_games(raw_dir: Path) -> tuple[list[dict], dict]:
             league = f"X_{code}"
             leagues.add(league)
             games.append({"date": when, "league": league, "home": row.get("Home", "").strip(), "away": row.get("Away", "").strip(),
-                          "hs": hg, "as": ag, "hst": None, "ast": None,
+                          "hs": hg, "as": ag, "hst": None, "ast": None, "season": str(row.get("Season") or when.year),
                           # Extra-league files only carry closing prices; use none as features
                           # (to avoid training on information unavailable before kick-off).
                           "odds": None, "ou": None,
@@ -343,34 +348,71 @@ def train_sport(sport: str, games: list[dict], test_from: date, warmup_until: da
     return report, {"model": final, "features": GENERIC_FEATURES, "sport": sport, "trained_through": rows[-1]["date"].isoformat(), "n": int(len(y))}
 
 
-def train_football(games: list[dict], test_from: date, warmup_until: date) -> tuple[dict, dict]:
+def train_football(games: list[dict], test_from: date, warmup_until: date, raw: Path | None = None) -> tuple[dict, dict]:
+    from fetch_espn_soccer import load_all
+    from football_context_train import (GROUPS, SETPIECE_FEATURES, context_rows, drawdown, fast_model, holm, logloss,
+                                        paired_bootstrap, poisson_over, roi_by_month, select_groups)
+
+    raw = raw or Path("/workspace/rdk-train-data")
     X, rows = replay("football", games)
+    espn_rows = load_all(raw)
+    print(f"  espn rows {len(espn_rows)}")
+    ctx_feats, ctx_info = context_rows(games, raw, espn_rows)
+    del espn_rows
+    print(f"  context: {ctx_info}")
     dates = np.array([r["date"] for r in rows])
     keep = dates >= warmup_until
     X, rows, dates = X[keep], [r for r, k in zip(rows, keep) if k], dates[keep]
+    ctx_feats = [f for f, k in zip(ctx_feats, keep) if k]
+    ctx_mats = {grp: np.array([[f[n] for n in names] for f in ctx_feats], dtype=np.float64) for grp, names in GROUPS.items()}
+    setpiece = np.array([[f[n] for n in SETPIECE_FEATURES] for f in ctx_feats], dtype=np.float64)
+    del ctx_feats
     hs = np.array([r["hs"] for r in rows]); as_ = np.array([r["as"] for r in rows])
     y1x2 = np.where(hs > as_, 0, np.where(hs == as_, 1, 2))
     y_o25 = (hs + as_ > 2.5).astype(int)
     y_o15 = (hs + as_ > 1.5).astype(int)
     y_btts = ((hs > 0) & (as_ > 0)).astype(int)
     train, test = dates < test_from, dates >= test_from
-    # Rows without odds at all are kept: the trees learn a no-odds branch, which
-    # the live app needs for fixtures that have no price yet.
-    report = {"train_n": int(train.sum()), "test_n": int(test.sum()), "test_from": test_from.isoformat()}
+    report = {"train_n": int(train.sum()), "test_n": int(test.sum()), "test_from": test_from.isoformat(), "context_data": ctx_info}
+
+    # ---- feature-group selection on rolling validation seasons (holdout untouched)
+    print("  selecting context groups (rolling-origin validation)")
+    sel = select_groups(X[train], {g: m[train] for g, m in ctx_mats.items()}, y1x2[train], dates[train])
+    kept = sel["kept"]
+    # Holdout check per tested group, then Holm correction for testing many groups.
+    base_fast = fast_model(3).fit(X[train], y1x2[train])
+    base_rows = logloss(base_fast.predict_proba(X[test]), y1x2[test])
+    pvals, holdout = {}, {}
+    for grp, M in ctx_mats.items():
+        Xg = np.hstack([X, M])
+        m = fast_model(3).fit(Xg[train], y1x2[train])
+        rows_ll = logloss(m.predict_proba(Xg[test]), y1x2[test])
+        holdout[grp] = round(float(rows_ll.mean() - base_rows.mean()), 5)
+        pvals[grp] = paired_bootstrap(base_rows, rows_ll)
+    sel["holdout_ll_delta"] = holdout
+    sel["holdout_p_raw"] = {k: round(v, 4) for k, v in pvals.items()}
+    sel["holdout_p_holm"] = holm(pvals)
+    report["feature_selection"] = sel
+    print(f"  kept groups: {kept}")
+    ctx_names = [n for g in kept for n in GROUPS[g]]
+    Xf = np.hstack([X] + [ctx_mats[g] for g in kept]) if kept else X
+    feature_names = list(FOOTBALL_FEATURES) + ctx_names
+
     models = {}
     rng = np.random.default_rng(11)
 
     def augmented(Xa, ya):
-        # Copy a fifth of the rows with prices removed so the trees learn a
-        # sensible no-odds branch (Europe fixtures and fresh fixtures lack prices).
         pick = rng.random(len(ya)) < 0.2
         extra = Xa[pick].copy()
         extra[:, 16:20] = np.nan
         return np.vstack([Xa, extra]), np.concatenate([ya, ya[pick]])
 
+    # Before/after on the holdout with the full calibrated model.
+    before = make_model(3).fit(*augmented(X[train], y1x2[train]))
+    report["result_before_context"] = metrics(before.predict_proba(X[test]), y1x2[test])
     for key, y, classes in (("result", y1x2, 3), ("over25", y_o25, 2), ("over15", y_o15, 2), ("btts", y_btts, 2)):
-        m = make_model(classes).fit(*augmented(X[train], y[train]))
-        prob = m.predict_proba(X[test])
+        m = make_model(classes).fit(*augmented(Xf[train], y[train]))
+        prob = m.predict_proba(Xf[test])
         if classes == 3:
             report[key] = metrics(prob, y[test])
             imp = X[test][:, 16:19]
@@ -382,52 +424,98 @@ def train_football(games: list[dict], test_from: date, warmup_until: date) -> tu
             dc_hits = {"1X": yt != 2, "X2": yt != 0, "12": yt != 1}
             picks = hits = 0
             for j, name in enumerate(("1X", "X2", "12")):
-                sel = dc[:, j] >= 0.70
-                picks += int(sel.sum()); hits += int(dc_hits[name][sel].sum())
+                sel_dc = dc[:, j] >= 0.70
+                picks += int(sel_dc.sum()); hits += int(dc_hits[name][sel_dc].sum())
             report["double_chance_70"] = {"picks": picks, "hits": hits, "hit_rate": round(hits / picks, 4) if picks else None}
-            # Betting reality check for 70%+ result picks: ROI at pre-match average
-            # prices, and closing line value (pre-match price / closing price - 1).
             test_rows = [r for r, t in zip(rows, test) if t]
             top = prob.argmax(axis=1); sure = prob.max(axis=1) >= 0.70
-            profit = staked = 0.0; clv = []; best_profit = 0.0; value_n = value_profit = 0
+            p_avg, p_best, clv, bet_rows, clv_by = [], [], [], [], defaultdict(list)
             for i in np.where(sure)[0]:
                 r = test_rows[i]
                 if not r.get("odds"):
                     continue
-                price = r["odds"][top[i]]
-                staked += 1
                 won = top[i] == yt[i]
-                profit += (price - 1) if won else -1
+                p_avg.append((r["odds"][top[i]] - 1) if won else -1.0)
+                bet_rows.append(r)
                 if r.get("max"):
-                    best_profit += (r["max"][top[i]] - 1) if won else -1
+                    p_best.append((r["max"][top[i]] - 1) if won else -1.0)
                 if r.get("close"):
-                    clv.append(price / r["close"][top[i]] - 1)
+                    c = r["odds"][top[i]] / r["close"][top[i]] - 1
+                    clv.append(c)
+                    clv_by[r["league"]].append(c)
             report["result_70_betting"] = {
-                "bets": int(staked), "roi_avg_odds": round(profit / staked, 4) if staked else None,
-                "roi_best_odds": round(best_profit / staked, 4) if staked else None,
+                "bets": len(p_avg), "roi_avg_odds": round(float(np.mean(p_avg)), 4) if p_avg else None,
+                "roi_best_odds": round(float(np.mean(p_best)), 4) if p_best else None,
                 "mean_clv": round(float(np.mean(clv)), 4) if clv else None, "clv_n": len(clv),
             }
-            # Value bets: model probability x best price - 1 >= 5%, any probability.
+            report["clv_by_league"] = {k: {"n": len(v), "mean_clv": round(float(np.mean(v)), 4)} for k, v in sorted(clv_by.items()) if len(v) >= 10}
+            report["drawdown_result_70_avg_odds"] = drawdown(p_avg)
+            report["edge_decay_result_70"] = roi_by_month(bet_rows, p_avg)
+            v_profit, v_rows = [], []
             for i in range(len(test_rows)):
                 r = test_rows[i]
                 if not r.get("max"):
                     continue
                 for j in range(3):
-                    edge = prob[i, j] * r["max"][j] - 1
-                    if edge >= 0.05:
-                        value_n += 1
-                        value_profit += (r["max"][j] - 1) if j == yt[i] else -1
-            report["value_5pct_best_odds"] = {"bets": value_n, "roi": round(value_profit / value_n, 4) if value_n else None}
+                    if prob[i, j] * r["max"][j] - 1 >= 0.05:
+                        v_profit.append((r["max"][j] - 1) if j == yt[i] else -1.0)
+                        v_rows.append(r)
+            report["value_5pct_best_odds"] = {"bets": len(v_profit), "roi": round(float(np.mean(v_profit)), 4) if v_profit else None}
+            report["drawdown_value_5pct"] = drawdown(v_profit)
+            report["edge_decay_value_5pct"] = roi_by_month(v_rows, v_profit)
+            noodds = Xf[test].copy(); noodds[:, 16:20] = np.nan
+            report["result_without_odds"] = metrics(m.predict_proba(noodds), y[test])
         else:
             p = prob[:, 1]
             report[key] = {**metrics(np.stack([1 - p, p], axis=1), y[test]), "either_side_70": binary_hit(p, y[test])}
-        if key == "result":
-            noodds = X[test].copy(); noodds[:, 16:20] = np.nan
-            report["result_without_odds"] = metrics(m.predict_proba(noodds), y[test])
-        final = make_model(classes).fit(*augmented(X, y))
-        models[key] = final
-    # Per-league hit rate at 70% for the result market on the test season.
-    return report, {"models": models, "features": FOOTBALL_FEATURES, "trained_through": rows[-1]["date"].isoformat(), "n": int(len(rows))}
+        models[key] = make_model(classes).fit(*augmented(Xf, y))
+        print(f"  {key}: {report[key]}")
+
+    # ---- weaker markets: corners, cards, first and second half goals
+    hc = np.array([r.get("hc") if r.get("hc") is not None else np.nan for r in rows], dtype=float)
+    ac = np.array([r.get("ac") if r.get("ac") is not None else np.nan for r in rows], dtype=float)
+    cards = np.array([(r["hy"] + r["ay"] + (r.get("hr") or 0) + (r.get("ar") or 0)) if r.get("hy") is not None and r.get("ay") is not None else np.nan for r in rows])
+    hth = np.array([r.get("hthg") if r.get("hthg") is not None else np.nan for r in rows], dtype=float)
+    hta = np.array([r.get("htag") if r.get("htag") is not None else np.nan for r in rows], dtype=float)
+    Xs = np.hstack([Xf, setpiece])
+    ref_cols = np.hstack([ctx_mats["referee"]]) if "referee" not in kept else np.zeros((len(rows), 0))
+    Xs = np.hstack([Xs, ref_cols])
+    lg_corners = setpiece[:, SETPIECE_FEATURES.index("lg_corners")]
+    lg_cards = setpiece[:, SETPIECE_FEATURES.index("lg_cards")]
+    extra_specs = [
+        ("corners_o95", hc + ac, 9.5, lg_corners), ("corners_o105", hc + ac, 10.5, lg_corners),
+        ("cards_o35", cards, 3.5, lg_cards), ("cards_o45", cards, 4.5, lg_cards),
+        ("fh_o05", hth + hta, 0.5, None), ("fh_o15", hth + hta, 1.5, None), ("sh_o15", (hs - hth) + (as_ - hta), 1.5, None),
+    ]
+    markets = {}
+    for key, total, line, lg in extra_specs:
+        ok = ~np.isnan(total)
+        tr, te = ok & train, ok & test
+        if tr.sum() < 5000 or te.sum() < 500:
+            markets[key] = {"skipped": "not enough rows"}
+            continue
+        y = (total > line).astype(int)
+        m = make_model(2).fit(Xs[tr], y[tr])
+        p = m.predict_proba(Xs[te])[:, 1]
+        if lg is not None:
+            lam = np.where(np.isnan(lg[te]), np.nanmean(total[tr]), lg[te])
+            base = np.clip(poisson_over(lam, line), 0.01, 0.99)
+            base_name = "league running average (Poisson)"
+        else:
+            base = np.full(te.sum(), y[tr].mean())
+            base_name = "training base rate"
+        r_model = {**metrics(np.stack([1 - p, p], axis=1), y[te]), "either_side_70": binary_hit(p, y[te])}
+        r_base = metrics(np.stack([1 - base, base], axis=1), y[te])
+        keep_model = r_model["log_loss"] < r_base["log_loss"]
+        markets[key] = {"line": line, "train_n": int(tr.sum()), "test_n": int(te.sum()), "model": r_model,
+                        "baseline": {**r_base, "name": base_name}, "kept": bool(keep_model)}
+        print(f"  {key}: model {r_model['log_loss']} vs base {r_base['log_loss']} {'KEEP' if keep_model else 'drop'}")
+        if keep_model:
+            models[key] = make_model(2).fit(Xs[ok], y[ok])
+    report["extra_markets"] = markets
+    setpiece_names = feature_names + list(SETPIECE_FEATURES) + ([] if "referee" in kept else list(GROUPS["referee"]))
+    return report, {"models": models, "features": feature_names, "context_groups": kept, "extra_features": setpiece_names,
+                    "trained_through": rows[-1]["date"].isoformat(), "n": int(len(rows))}
 
 
 def main() -> None:
@@ -455,7 +543,7 @@ def main() -> None:
         print(f"== {sport}")
         if sport == "football":
             games, info = football_games(raw)
-            report, bundle = train_football(games, test_from, warmup)
+            report, bundle = train_football(games, test_from, warmup, raw)
         else:
             games = loader(raw)
             if len(games) < 2000:

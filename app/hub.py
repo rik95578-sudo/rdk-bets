@@ -57,6 +57,29 @@ class Hub:
             RDK.build(sports)
         except Exception:  # noqa: BLE001
             log.exception("RDK AI build failed; base models still serve")
+            return
+        # Cup and European games (fixture congestion) come from ESPN's free scoreboard;
+        # fetched after the main load so they never delay the first predictions.
+        from app.memtrim import trim
+
+        trim()
+        threading.Thread(target=self._espn_context, args=(sports,), daemon=True).start()
+
+    @staticmethod
+    def _espn_context(sports: dict) -> None:
+        try:
+            from app.espn_soccer import recent
+            from app.rdk_ai.runtime import RDK
+
+            rows = recent(days=40)
+            RDK.set_espn(rows, sports)
+            log.info("ESPN context added: %s matches", len(rows))
+            del rows
+            from app.memtrim import trim
+
+            trim()
+        except Exception:  # noqa: BLE001
+            log.exception("ESPN context failed; factors use league data only")
 
     def snapshot(self) -> dict[str, object]:
         with self._lock:

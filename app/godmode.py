@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 
+from app import snapshot, storage, weather
 from app.config import settings
 from app.rdk_ai.runtime import RDK
 
@@ -66,17 +67,11 @@ def _json_path(name: str):
 
 
 def _read(name: str, default):
-    try:
-        return json.loads(_json_path(name).read_text())
-    except (OSError, ValueError):
-        return default
+    return storage.read(name, default)
 
 
 def _write(name: str, value) -> None:
-    path = _json_path(name)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(value))
-    tmp.replace(path)
+    storage.write(name, value)
 
 
 def kelly(prob: float, odds: float | None, fraction: float = 0.25, cap: float = 0.05) -> float:
@@ -123,8 +118,13 @@ def _football_candidates(sport, fixture, pred: dict, when: datetime) -> list[dic
         away_name = sport.index.resolve(fixture.away).name
     except Exception:  # noqa: BLE001
         pass
+    meta = (fixture.extra or {}).get("meta") or {}
+    wx = None
+    st_home = (RDK.context.stadiums.get(home_name) if RDK.context else None) or {}
+    if st_home:
+        wx = weather.get(st_home["lat"], st_home["lon"], when.date())
     ai = RDK.football(home_name, away_name, when.date(), odds=fixture.odds, over_odds=(fixture.extra or {}).get("ou"),
-                      league=fixture.competition_id)
+                      league=fixture.competition_id, referee=meta.get("referee", ""), wx=wx)
     source = "RDK AI ensemble" if ai else "Dixon-Coles"
     ph, pd, pa = outcomes.get("home", 0), outcomes.get("draw", 0), outcomes.get("away", 0)
     o15, o25, btts = dc_over15, dc_over25, dc_btts
@@ -154,7 +154,80 @@ def _football_candidates(sport, fixture, pred: dict, when: datetime) -> list[dic
         _selection(base, "Both teams to score", "BTTS: Yes", "btts_y", btts, source=source),
         _selection(base, "Both teams to score", "BTTS: No", "btts_n", 1 - btts, source=source),
     ]
+    # Asian handicap and extra goal lines from the Dixon-Coles score grid (draw-no-bet uses the ensemble).
+    diff = np.subtract.outer(np.arange(n), np.arange(n))
+    if n > 1:
+        dnb = ph / (ph + pa) if (ph + pa) else None
+        if dnb:
+            out.append(_selection(base, "Asian handicap", f"{home} 0 (draw no bet)", "ah_h0", dnb, source=source))
+            out.append(_selection(base, "Asian handicap", f"{away} 0 (draw no bet)", "ah_a0", 1 - dnb, source=source))
+        out.append(_selection(base, "Asian handicap", f"{home} -1.5", "ah_h-1.5", float(matrix[diff >= 2].sum()), source="Dixon-Coles"))
+        out.append(_selection(base, "Asian handicap", f"{away} +1.5", "ah_a+1.5", float(matrix[diff <= 1].sum()), source="Dixon-Coles"))
+        out.append(_selection(base, "Asian handicap", f"{away} -1.5", "ah_a-1.5", float(matrix[diff <= -2].sum()), source="Dixon-Coles"))
+        out.append(_selection(base, "Asian handicap", f"{home} +1.5", "ah_h+1.5", float(matrix[diff >= -1].sum()), source="Dixon-Coles"))
+        o35 = float(matrix[tot >= 4].sum())
+        out.append(_selection(base, "Goals 3.5", "Over 3.5 goals", "o35", o35, source="Dixon-Coles"))
+        out.append(_selection(base, "Goals 3.5", "Under 3.5 goals", "u35", 1 - o35, source="Dixon-Coles"))
+    if ai:
+        for key, market, label, line in (("corners_o95", "Corners", "corners", 9.5), ("corners_o105", "Corners", "corners", 10.5),
+                                         ("cards_o35", "Cards", "cards", 3.5), ("cards_o45", "Cards", "cards", 4.5),
+                                         ("fh_o05", "First half goals", "first-half goals", 0.5), ("fh_o15", "First half goals", "first-half goals", 1.5),
+                                         ("sh_o15", "Second half goals", "second-half goals", 1.5)):
+            if key in ai:
+                out.append(_selection(base, market, f"Over {line} {label}", key, ai[key], source="RDK AI"))
+                out.append(_selection(base, market, f"Under {line} {label}", key.replace("_o", "_u"), 1 - ai[key], source="RDK AI"))
+    sharp = _sharp_lookup(sport, fixture, when)
+    if sharp:
+        for sel in out:
+            if sel["market"] == "Match winner":
+                name = {"home": sharp["names"][0], "away": sharp["names"][1], "draw": "Draw"}[sel["key"]]
+                row = sharp["h2h"].get(name) or {}
+                sel["pinnacle_odds"] = row.get("pinnacle")
+                sel["sharp_prob"] = row.get("sharp_prob")
+                if row.get("best") and (not sel.get("best_odds") or row["best"] > sel["best_odds"]):
+                    sel["best_odds"] = round(row["best"], 2)
+                    sel["best_book"] = row.get("best_book")
+                    price = sel["best_odds"]
+                    sel["edge"] = round(sel["probability"] * price - 1, 4)
+                    sel["kelly_quarter"] = kelly(sel["probability"], price)
     return out
+
+
+_SHARP: dict = {"index": {}, "at": 0.0}
+
+
+def _sharp_index(hub) -> None:
+    """Index The Odds API events by (sport, date, home key, away key) once per build."""
+    from app.integrations import odds_api
+
+    index = {}
+    if odds_api.enabled():
+        for e in odds_api.events():
+            sport = hub.get(e.get("sport") or "")
+            if sport is None or not e.get("start"):
+                continue
+            try:
+                hk, ak = sport.index.key_of(e["home"]), sport.index.key_of(e["away"])
+            except Exception:  # noqa: BLE001
+                continue
+            summary = odds_api.summarise(e)
+            summary["names"] = (e["home"], e["away"])
+            index[(sport.id, e["start"][:10], hk, ak)] = summary
+    _SHARP["index"] = index
+
+
+def _sharp_lookup(sport, fixture, when: datetime) -> dict | None:
+    if not _SHARP["index"]:
+        return None
+    try:
+        hk, ak = sport.index.key_of(fixture.home), sport.index.key_of(fixture.away)
+    except Exception:  # noqa: BLE001
+        return None
+    for day in (when.date(), when.date() - timedelta(days=1), when.date() + timedelta(days=1)):
+        hit = _SHARP["index"].get((sport.id, day.isoformat(), hk, ak))
+        if hit:
+            return hit
+    return None
 
 
 def _base(sport, fixture, pred: dict) -> dict:
@@ -227,10 +300,47 @@ def candidates(hub, days: int = 7, force: bool = False, wait: bool = True) -> li
         return _build(hub, days)
 
 
+def load_cached() -> int:
+    """Boot: restore the last God Mode list so it shows at once while fresh data loads."""
+    saved = _read("godmode_candidates.json", {})
+    rows = saved.get("candidates") or []
+    now = _now()
+    keep = []
+    for c in rows:
+        start = _parse_start(c.get("start_time") or c.get("start") or "")
+        if start is None or start >= now - timedelta(minutes=5):
+            keep.append(c)
+    with _lock:
+        if not _cache["candidates"] and keep:
+            _cache["candidates"] = keep
+            # Marked stale so the first request after data loads triggers a rebuild.
+            _cache["at"] = min(float(saved.get("at") or 0), time.time() - CACHE_SECONDS - 1)
+            _cache["restored_at"] = saved.get("at")
+    return len(keep)
+
+
 def _build(hub, days: int) -> list[dict]:
+    if not getattr(hub, "loaded", True) or not hub.snapshot():
+        # Never replace a restored list with an empty one built before data exists.
+        return _cache["candidates"]
     now = _now()
     horizon = now + timedelta(days=days)
     found: list[dict] = []
+    try:
+        _sharp_index(hub)
+    except Exception as exc:  # noqa: BLE001
+        log.info("sharp index failed: %s", exc)
+    try:
+        football = hub.get("football")
+        if football is not None and RDK.context is not None:
+            pts = []
+            for fx in getattr(football, "fixtures", []) or []:
+                st = RDK.context.stadiums.get(fx.home)
+                if st:
+                    pts.append((st["lat"], st["lon"]))
+            weather.prefetch(pts)
+    except Exception as exc:  # noqa: BLE001
+        log.info("weather prefetch failed: %s", exc)
     for sport in hub.snapshot().values():
         # Combat sports use a low-confidence record comparison that looks fighters
         # up on the web one by one, so they never belong in a 70%+ list.
@@ -251,6 +361,10 @@ def _build(hub, days: int) -> list[dict]:
             except Exception:  # noqa: BLE001
                 continue
             try:
+                snapshot.put(f"/api/predict/{sport.id}/{fixture.id}", pred)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
                 if sport.id == "football":
                     found.extend(_football_candidates(sport, fixture, pred, start))
                 else:
@@ -262,6 +376,14 @@ def _build(hub, days: int) -> list[dict]:
     with _lock:
         _cache["candidates"] = found
         _cache["at"] = time.time()
+        _cache.pop("restored_at", None)
+    try:
+        from app.memtrim import trim
+
+        trim()
+        _write("godmode_candidates.json", {"at": _cache["at"], "candidates": found})
+    except Exception as exc:  # noqa: BLE001
+        log.info("could not persist candidates: %s", exc)
     return found
 
 
@@ -273,7 +395,8 @@ def god_mode(hub, threshold: float = 0.70, days: int = 7) -> dict:
     # strongest selection, e.g. "Over 1.5" rather than also "1X" for the same game.
     log_picks(picks)
     return {"threshold": threshold, "count": len(picks), "picks": picks[:200], "generated": _now().isoformat(),
-            "building": building(), "built_at": _cache["at"] or None}
+            "building": building(), "built_at": _cache.get("restored_at") or _cache["at"] or None,
+            "stale": bool(_cache.get("restored_at"))}
 
 
 def value_bets(hub, min_edge: float = 0.03, days: int = 7) -> dict:
@@ -596,3 +719,94 @@ def simulate(prediction: dict, sims: int = 10000, seed: int = 7) -> dict:
         out["draw"] = round(float(np.mean((u >= p_home) & (u < p_home + p_draw))), 4)
     out["away_win"] = round(float(np.mean(u >= p_home + p_draw)), 4)
     return out
+
+
+# ---------------------------------------------------------------- Factors breakdown
+_FACTOR_ROWS = [
+    # group, label, home key, away key (or None for a match-level value), unit, decimals
+    ("travel", "Away travel distance", None, "dist_km", "km", 0),
+    ("travel", "Time zones crossed", None, "tz_gap", "h", 0),
+    ("travel", "Stadium altitude", None, "elev_home", "m", 0),
+    ("weather", "Rain on the day", None, "rain_mm", "mm", 1),
+    ("weather", "Wind (mean)", None, "wind_kmh", "km/h", 0),
+    ("weather", "Max temperature", None, "temp_max", "°C", 0),
+    ("congestion", "Games in last 7 days", "n7_h", "n7_a", "", 0),
+    ("congestion", "Games in last 30 days", "n30_h", "n30_a", "", 0),
+    ("congestion", "Days since last away game", "since_away_h", "since_away_a", "d", 0),
+    ("congestion", "Europe/cup game in last 4 days", "euro4_h", "euro4_a", "", 0),
+    ("congestion", "Days of rest", "rest_all_h", "rest_all_a", "d", 0),
+    ("congestion", "Home run / away run", "home_run_h", "away_run_a", "games", 0),
+    ("motivation", "League position", "pos_h", "pos_a", "", 0),
+    ("motivation", "Points behind top", "gap_top_h", "gap_top_a", "pts", 0),
+    ("motivation", "Points from top 4", "gap_top4_h", "gap_top4_a", "pts", 0),
+    ("motivation", "Points above drop", "gap_drop_h", "gap_drop_a", "pts", 0),
+    ("motivation", "Nothing to play for", "dead_h", "dead_a", "", 0),
+    ("referee", "Referee cards per game", None, "ref_cards", "", 1),
+    ("referee", "Referee home-win bias", None, "ref_home_bias", "", 2),
+    ("manager", "Days in charge", "mgr_days_h", "mgr_days_a", "d", 0),
+    ("manager", "New manager (bounce)", "new_mgr_h", "new_mgr_a", "", 0),
+    ("manager", "Sack pressure", "sack_h", "sack_a", "", 2),
+    ("halves", "Second-half drop-off", "h2_drop_h", "h2_drop_a", "", 2),
+    ("halves", "Leads blown", "blown_h", "blown_a", "", 2),
+    ("late", "Late goals scored (75'+)", "late_for_h", "late_for_a", "", 2),
+    ("late", "Late goals conceded (75'+)", "late_against_h", "late_against_a", "", 2),
+    ("setpiece", "Corners for per game", "corn_f_h", "corn_f_a", "", 1),
+    ("setpiece", "Cards per game", "card_f_h", "card_f_a", "", 1),
+]
+_GROUP_NAMES = {"travel": "Travel & altitude", "weather": "Weather", "congestion": "Fixture congestion",
+                "motivation": "Motivation (league table)", "referee": "Referee", "manager": "Manager",
+                "halves": "Second-half patterns", "late": "Late goals", "setpiece": "Corners & cards form"}
+
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if f != f else f
+
+
+def football_factors(hub, fixture_id: str) -> dict:
+    """Every prediction factor for one fixture, and which ones the model actually uses."""
+    sport = hub.get("football")
+    fixture = next((f for f in (getattr(sport, "fixtures", []) or []) if f.id == fixture_id), None) if sport else None
+    if fixture is None:
+        return {"available": False, "reason": "fixture not found"}
+    if RDK.context is None:
+        return {"available": False, "reason": "context tables not loaded"}
+    when = _parse_start(fixture.start_time) or _now()
+    home, away = fixture.home, fixture.away
+    try:
+        home = sport.index.resolve(fixture.home).name
+        away = sport.index.resolve(fixture.away).name
+    except Exception:  # noqa: BLE001
+        pass
+    meta = (fixture.extra or {}).get("meta") or {}
+    st = RDK.context.stadiums.get(home) or {}
+    wx = weather.get(st["lat"], st["lon"], when.date()) if st else None
+    cf = RDK.context_features(home, away, when.date(), fixture.competition_id, referee=meta.get("referee", ""), wx=wx) or {}
+    bundle = RDK._bundle("football") or {}
+    used = set(bundle.get("context_groups") or [])
+    if bundle.get("extra_features"):
+        used_extra = True
+    else:
+        used_extra = False
+    report = (RDK.summary().get("sports", {}).get("football", {}) or {}).get("report", {}) or {}
+    sel = (report.get("feature_selection") or {}).get("groups", {})
+    groups: dict[str, dict] = {}
+    for group, label, hk, ak, unit, dec in _FACTOR_ROWS:
+        hv = _num(cf.get(hk)) if hk else None
+        av = _num(cf.get(ak))
+        if hv is None and av is None:
+            continue
+        g = groups.setdefault(group, {"id": group, "name": _GROUP_NAMES[group],
+                                      "used": (group in used) if group != "setpiece" else used_extra,
+                                      "val_ll_delta": (sel.get(group) or {}).get("mean_delta"), "rows": []})
+        g["rows"].append({"label": label, "home": None if hv is None else round(hv, dec),
+                          "away": None if av is None else round(av, dec), "unit": unit, "match_level": hk is None})
+    return {"available": True, "fixture_id": fixture_id, "home": fixture.home, "away": fixture.away,
+            "kickoff": fixture.start_time, "referee": meta.get("referee") or None,
+            "venue": {"club": st.get("club"), "lat": st.get("lat"), "lon": st.get("lon"), "elevation_m": st.get("elev")} if st else None,
+            "weather": wx, "groups": list(groups.values()),
+            "note": "Groups marked 'used' passed the out-of-sample test (lower log loss on rolling validation seasons); "
+                    "the rest are shown for context only."}

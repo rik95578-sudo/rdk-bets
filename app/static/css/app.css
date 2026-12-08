@@ -495,3 +495,29 @@ table.matrix td { background: rgba(61, 255, 143, var(--a, 0.08)); color: var(--t
   .tab { font-size: 14px; }
   .gm-title { font-size: 52px; }
 }
+
+/* Background refresh badge: data stays on screen while fresh numbers load. */
+.top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.upd { display: none; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; letter-spacing: .02em;
+  color: var(--muted, #9aa3b2); background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1);
+  padding: 4px 9px; border-radius: 999px; white-space: nowrap; }
+.upd i { width: 7px; height: 7px; border-radius: 50%; background: #f5c542; animation: updpulse 1.2s ease-in-out infinite; }
+body.is-updating .upd { display: inline-flex; }
+@keyframes updpulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+/* Live scores on fixture cards */
+.live-score { margin: 0 0 6px; font-size: 13px; display: flex; align-items: center; gap: 6px; }
+.live-score b { font-size: 15px; }
+.live-dot { background: #e5484d; color: #fff; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; animation: updpulse 1.6s infinite; }
+.live-score .ft { background: rgba(255,255,255,.1); font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; }
+.fixture.is-live { border-color: rgba(229,72,77,.5); }
+/* Factors breakdown on the match page */
+.factors { margin: 10px 0 14px; }
+.factor-group { border-top: 1px solid rgba(255,255,255,.08); padding: 6px 0; }
+.factor-group summary { display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-weight: 600; font-size: 14px; list-style: none; }
+.factor-group summary::-webkit-details-marker { display: none; }
+.factor-group small { font-size: 10px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+.factor-group small.used { background: rgba(52,199,89,.16); color: #4cd964; }
+.factor-group small.ctx { background: rgba(255,255,255,.08); color: var(--muted, #9aa3b2); }
+.factor-row { display: grid; grid-template-columns: 1.6fr 1fr 1fr; gap: 6px; font-size: 13px; padding: 4px 0; align-items: center; }
+.factor-row b { text-align: right; font-variant-numeric: tabular-nums; }
+.factor-row.head b { font-size: 11px; color: var(--muted, #9aa3b2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

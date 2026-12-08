@@ -249,6 +249,7 @@ class Football:
         self.index = NameIndex(ALIASES)
         self.by_id: dict[str, Fixture] = {}
         self.fixture_ou: dict[tuple[str, str, str], tuple[float, float]] = {}
+        self.fixture_meta: dict[tuple[str, str, str], dict] = {}
         self.fixture_best: dict[tuple[str, str, str], dict] = {}
         self.clubelo = ClubElo()
         self.europe_note: str | None = None
@@ -310,6 +311,11 @@ class Football:
                                 "hr": _num(row.get("HR")),
                                 "ar": _num(row.get("AR")),
                                 "close": _close_odds(row),
+                                "season": season,
+                                "referee": (row.get("Referee") or "").strip(),
+                                "hthg": _num(row.get("HTHG")),
+                                "htag": _num(row.get("HTAG")),
+                                "time": (row.get("Time") or "").strip(),
                             }
                         )
         if len(matches) < 100:
@@ -415,7 +421,8 @@ class Football:
                         home_key=home_row.key,
                         away_key=away_row.key,
                         extra={"ou": self.fixture_ou.get((day, home_row.key, away_row.key)),
-                               "best": self.fixture_best.get((day, home_row.key, away_row.key)) or {}},
+                               "best": self.fixture_best.get((day, home_row.key, away_row.key)) or {},
+                               "meta": self.fixture_meta.get((day, home_row.key, away_row.key)) or {}},
                     )
                     fixtures.append(fixture)
         self._load_europe(fixtures, seen)
@@ -549,6 +556,8 @@ class Football:
                     best[label] = value
             if best:
                 self.fixture_best[key] = best
+            self.fixture_meta[key] = {"referee": (row.get("Referee") or "").strip(), "time": (row.get("Time") or "").strip(),
+                                      "league": (row.get("Div") or "").strip()}
         return found
 
     def describe(self) -> dict:

@@ -14,6 +14,7 @@ const state = {
   loading: false,
   error: null,
   fullMatrix: false,
+  live: [],
 };
 
 if (new URLSearchParams(location.search).has("standalone")) {
@@ -26,7 +27,35 @@ function esc(value) {
   }[ch]));
 }
 
-async function api(path) {
+// Last good responses are kept on the phone, so the app opens with data at once and
+// refreshes in the background. A small "updating…" badge shows meanwhile.
+const LSC = {
+  get(path) { try { const v = JSON.parse(localStorage.getItem(`rdkc:${path}`)); return v ? v.b : null; } catch { return null; } },
+  set(path, body) { try { const s = JSON.stringify({ t: Date.now(), b: body }); if (s.length < 450000) localStorage.setItem(`rdkc:${path}`, s); } catch { /* storage full */ } },
+};
+window.RDKCache = LSC;
+let readyTimer = null;
+let inflight = 0;
+function setUpdating(on) {
+  document.body.classList.toggle("is-updating", Boolean(on) || inflight > 0);
+  if (on && !readyTimer) {
+    readyTimer = setInterval(async () => {
+      try {
+        const r = await fetch(`${BASE}/healthz`, { cache: "no-store" });
+        const j = await r.json();
+        if (j.loaded) {
+          clearInterval(readyTimer); readyTimer = null;
+          document.body.classList.remove("is-updating");
+          window.dispatchEvent(new Event("rdk:fresh"));
+        }
+      } catch { /* offline: keep showing the saved data */ }
+    }, 8000);
+  }
+}
+window.RDKUpdating = setUpdating;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function api(path, attempt = 0) {
   const response = await fetch(`${BASE}${path}`);
   const text = await response.text();
   let body = null;
@@ -34,6 +63,12 @@ async function api(path) {
   if (response.status === 401 || response.status === 429) {
     window.location.replace("/");
     throw new Error("Private");
+  }
+  if (response.status === 503 && attempt < 60) {
+    // The server is still loading fresh data: keep what's on screen and retry quietly.
+    setUpdating(true);
+    await sleep(6000);
+    return api(path, attempt + 1);
   }
   if (!response.ok) {
     const detail = body?.detail;
@@ -43,7 +78,33 @@ async function api(path) {
     error.status = response.status;
     throw error;
   }
+  if (response.headers.get("X-RDK-Stale") === "1") setUpdating(true);
+  LSC.set(path, body);
   return body;
+}
+
+// ---------------------------------------------------------------- live scores
+const norm = (name) => String(name || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  .replace(/\b(fc|afc|cf|sc|ac|the|and|club|de|real)\b|&|\./g, " ").replace(/\s+/g, " ").trim();
+function sameTeam(a, b) {
+  const x = norm(a); const y = norm(b);
+  if (!x || !y) return false;
+  if (x === y || x.includes(y) || y.includes(x)) return true;
+  const tx = x.split(" ").filter((t) => t.length >= 4);
+  return tx.some((t) => y.split(" ").includes(t));
+}
+function liveFor(fixture) {
+  return (state.live || []).find((e) => sameTeam(e.home, fixture.home) && sameTeam(e.away, fixture.away)
+    || sameTeam(e.home_short, fixture.home) && sameTeam(e.away_short, fixture.away));
+}
+async function loadLive() {
+  try {
+    const r = await fetch(`${BASE}/api/live`, { cache: "no-store" });
+    if (!r.ok) return;
+    const j = await r.json();
+    state.live = j.events || [];
+    if (state.tab === "fixtures" && !state.detailOnly && !state.loading) render();
+  } catch { /* optional */ }
 }
 
 function pct(probability) {
@@ -154,8 +215,9 @@ function renderFixtures() {
   if (!state.fixtures.length) {
     return `<section class="card empty"><p class="kicker">Fixtures</p><h3>Nothing scheduled in this window</h3><p class="muted">You can still price any matchup from the Predict tab.</p><button class="btn" type="button" data-go="predict">Predict a matchup</button></section>`;
   }
-  return state.fixtures.map((fixture) => `
-    <article class="card fixture">
+  return state.fixtures.map((fixture) => { const lv = liveFor(fixture); return `
+    <article class="card fixture${lv && lv.state === "in" ? " is-live" : ""}">
+      ${lv ? `<p class="live-score"><span class="${lv.state === "in" ? "live-dot" : "ft"}">${lv.state === "in" ? "LIVE" : "FT"}</span> <b>${esc(lv.score_home)}–${esc(lv.score_away)}</b> ${lv.state === "in" ? esc(lv.detail || lv.clock || "") : ""}</p>` : ""}
       <div class="fixture-top">
         <p class="kicker">${fixture.badge ? `<span class="comp-badge">${esc(fixture.badge)}</span>` : ""}${esc(fixture.competition_name)}</p>
         <p class="when">${esc(whenLabel(fixture))}</p>
@@ -166,7 +228,7 @@ function renderFixtures() {
         <div class="side"><span class="mark">${esc(initials(fixture.away))}</span>${esc(fixture.away)}</div>
       </div>
       <button class="btn full" type="button" data-fixture="${esc(fixture.id)}">Probabilities</button>
-    </article>`).join("");
+    </article>`; }).join("");
 }
 
 function renderPredictForm(message = "", candidates = []) {
@@ -339,32 +401,42 @@ function renderInner() {
   }
 }
 
-async function loadSports() {
-  state.loading = true;
-  render();
-  try {
-    state.sports = await api("/api/sports");
-    if (!state.sports.some((sport) => sport.id === state.sport) && state.sports[0]) {
-      state.sport = state.sports[0].id;
-    }
-    const current = state.sports.find((sport) => sport.id === state.sport);
-    if (current?.competitions?.length && !state.competition) {
-      state.competition = current.id === "football" ? "E0" : current.competitions[0].id;
-    }
-    state.error = null;
-  } catch (error) {
-    state.error = error.message;
-  } finally {
-    state.loading = false;
-    render();
-    if (!state.error && state.tab === "fixtures") loadFixtures();
+function applySports() {
+  if (!state.sports.some((sport) => sport.id === state.sport) && state.sports[0]) {
+    state.sport = state.sports[0].id;
+  }
+  const current = state.sports.find((sport) => sport.id === state.sport);
+  if (current?.competitions?.length && !state.competition) {
+    state.competition = current.id === "football" ? "E0" : current.competitions[0].id;
   }
 }
 
-async function loadFixtures() {
-  state.loading = true;
-  state.error = null;
-  render();
+async function loadSports(silent = false) {
+  const saved = LSC.get("/api/sports");
+  if (saved && !state.sports.length) { state.sports = saved; applySports(); silent = true; }
+  if (!silent) { state.loading = true; render(); }
+  inflight += 1; setUpdating(false);
+  try {
+    state.sports = await api("/api/sports");
+    applySports();
+    state.error = null;
+  } catch (error) {
+    if (!state.sports.length) state.error = error.message;
+  } finally {
+    inflight -= 1; setUpdating(false);
+    state.loading = false;
+    render();
+    if (!state.error && state.tab === "fixtures") loadFixtures(silent);
+  }
+}
+
+function fixturesPath() {
+  const params = new URLSearchParams({ days: "16" });
+  if (state.competition) params.set("competition", state.competition);
+  return `/api/sports/${state.sport}/fixtures?${params}`;
+}
+
+async function loadFixtures(silent = false) {
   const sport = state.sports.find((item) => item.id === state.sport);
   if (sport && sport.available === false) {
     state.loading = false;
@@ -373,23 +445,30 @@ async function loadFixtures() {
     render();
     return;
   }
-  const params = new URLSearchParams({ days: "16" });
-  if (state.competition) params.set("competition", state.competition);
+  const path = fixturesPath();
+  const saved = LSC.get(path);
+  state.error = null;
+  if (saved) { state.fixtures = saved; silent = true; }
+  if (!silent) { state.loading = true; }
+  render();
+  inflight += 1; setUpdating(false);
   try {
-    state.fixtures = await api(`/api/sports/${state.sport}/fixtures?${params}`);
+    const rows = await api(path);
+    if (path === fixturesPath()) state.fixtures = rows;
   } catch (error) {
-    state.error = error.message;
-    state.fixtures = [];
+    if (!state.fixtures.length || !silent) { state.error = error.message; state.fixtures = []; }
   } finally {
+    inflight -= 1; setUpdating(false);
     state.loading = false;
-    render();
+    if (state.tab === "fixtures" && !(state.detailOnly && state.prediction)) render();
   }
 }
 
 async function openFixture(id) {
-  state.loading = true;
   state.detailOnly = window.innerWidth < 960;
-  render();
+  const path = `/api/predict/${state.sport}/${encodeURIComponent(id)}`;
+  const saved = LSC.get(path);
+  if (saved) { state.prediction = saved; state.loading = false; render(); } else { state.loading = true; render(); }
   try {
     state.prediction = await api(`/api/predict/${state.sport}/${encodeURIComponent(id)}`);
     state.error = null;
@@ -524,6 +603,16 @@ document.body.addEventListener("input", (event) => {
     } catch { /* suggestions are optional */ }
   }, 220);
 });
+
+// Auto-refresh without reloading the page: live scores every 45s, fixtures every 5 minutes,
+// and everything once the server finishes loading fresh data after a restart.
+window.addEventListener("rdk:fresh", () => loadSports(true));
+setInterval(() => { if (document.visibilityState === "visible") loadLive(); }, 45000);
+setInterval(() => {
+  if (document.visibilityState === "visible" && state.tab === "fixtures" && !state.detailOnly && !state.loading) loadFixtures(true);
+}, 5 * 60 * 1000);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { loadLive(); if (state.tab === "fixtures") loadFixtures(true); } });
+loadLive();
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register(`${BASE}/sw.js`).catch(() => {});

@@ -60,6 +60,7 @@ PRIVATE_HTML = """<!DOCTYPE html>
 
 _PUBLIC_EXACT = {
     "/health",
+    "/healthz",
     "/robots.txt",
     "/manifest.webmanifest",
     "/sw.js",

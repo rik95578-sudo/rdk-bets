@@ -1,0 +1,55 @@
+name: weekly-retrain
+# Rebuilds the RDK AI models from free data every Monday 04:00 UTC, commits them,
+# and redeploys Render if the RENDER_DEPLOY_HOOK secret is set
+# (Render dashboard > rdk-bets > Settings > Deploy Hook; store it as a repo secret).
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: retrain
+  cancel-in-progress: false
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      DATA: ${{ github.workspace }}/../train-data
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Restore raw data cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../train-data
+          key: train-data-${{ github.run_id }}
+          restore-keys: train-data-
+      - name: Install
+        run: pip install -r requirements.txt
+      - name: Fetch ESPN soccer (incremental)
+        run: python -u scripts/fetch_espn_soccer.py --data-dir "$DATA"
+      - name: Build context tables (stadiums, weather, managers)
+        run: python -u scripts/build_context.py --data-dir "$DATA"
+      - name: Train
+        run: python -u scripts/train_models.py --data-dir "$DATA"
+      - name: Test
+        run: pip install pytest && python -m pytest -q
+      - name: Commit models
+        run: |
+          git config user.name "rdk-retrain-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add app/rdk_ai/models data/rdk_ai_stats.json data/context
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "Weekly retrain $(date -u +%Y-%m-%d)"
+          git push
+      - name: Redeploy Render
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then echo "RENDER_DEPLOY_HOOK not set; Render auto-deploys on commit if enabled"; exit 0; fi
+          curl -s -o /dev/null -w 'deploy hook HTTP %{http_code}\n' -X POST "$HOOK"

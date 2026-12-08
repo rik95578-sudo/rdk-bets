@@ -30,12 +30,19 @@
   const bets = () => LS.get("rdk_bets", []);
   const legs = () => LS.get("rdk_acca", []);
 
-  async function api(path, opts) {
+  async function api(path, opts, attempt = 0) {
     const r = await fetch(`${BASE}${path}`, opts);
     if (r.status === 401 || r.status === 429) { location.replace("/"); throw new Error("Private"); }
     const t = await r.text();
     let b = null; try { b = t ? JSON.parse(t) : null; } catch { b = { detail: t }; }
+    if (r.status === 503 && attempt < 60 && (!opts || !opts.method || opts.method === "GET")) {
+      if (window.RDKUpdating) window.RDKUpdating(true);
+      await new Promise((ok) => setTimeout(ok, 6000));
+      return api(path, opts, attempt + 1);
+    }
     if (!r.ok) throw new Error((b && (typeof b.detail === "string" ? b.detail : b.detail?.message)) || `Request failed (${r.status})`);
+    if (r.headers.get("X-RDK-Stale") === "1" && window.RDKUpdating) window.RDKUpdating(true);
+    if ((!opts || !opts.method) && window.RDKCache) window.RDKCache.set(path, b);
     return b;
   }
   function rerender() { if (window.RDKApp) window.RDKApp.render(); }
@@ -93,17 +100,22 @@
   }
 
   // ---------------------------------------------------------------- GOD MODE
-  async function loadGod() {
-    S.godLoading = true; S.godError = null; rerender();
+  async function loadGod(silent = false) {
+    const gPath = `/api/godmode?threshold=${S.threshold / 100}&days=7`;
+    if (!S.god && window.RDKCache) { const saved = window.RDKCache.get(gPath); if (saved) { S.god = saved; silent = true; } }
+    if (!silent || !S.god) { S.godLoading = !S.god; }
+    S.godError = null; rerender();
+    if (S.god && window.RDKUpdating) document.body.classList.add("is-updating");
     try {
       const [g, ai] = await Promise.all([
         api(`/api/godmode?threshold=${S.threshold / 100}&days=7`),
         S.ai ? Promise.resolve(S.ai) : api("/api/ai/summary").catch(() => null),
       ]);
       S.god = g; S.ai = ai;
-    } catch (e) { S.godError = e.message; }
+    } catch (e) { if (!S.god) S.godError = e.message; }
     S.godLoading = false; rerender();
-    if (S.god?.building) { clearTimeout(S.godTimer); S.godTimer = setTimeout(() => { if (window.RDKApp && document.querySelector(".gm-hero")) loadGod(); }, 15000); }
+    if (window.RDKUpdating) window.RDKUpdating(Boolean(S.god?.building || S.god?.stale));
+    if (S.god?.building || S.god?.stale) { clearTimeout(S.godTimer); S.godTimer = setTimeout(() => { if (window.RDKApp && document.querySelector(".gm-hero")) loadGod(true); }, 15000); }
   }
   function aiStats() {
     const ai = S.ai;
@@ -124,7 +136,9 @@
   }
   function renderGod() {
     if (!S.god && !S.godLoading && !S.godError) setTimeout(loadGod, 0);
-    const markets = ["all", "Match winner", "Double chance", "Goals 1.5", "Goals 2.5", "BTTS", "Winner"];
+    const present = new Set((S.god?.picks || []).map((p) => p.market));
+    const markets = ["all", "Match winner", "Double chance", "Goals 1.5", "Goals 2.5", "Goals 3.5", "Both teams to score", "Asian handicap", "Corners", "Cards", "First half goals", "Second half goals", "Winner"].filter((m) => m === "all" || m === S.market || present.has(m));
+    const chipName = { "Both teams to score": "BTTS", "First half goals": "1st half", "Second half goals": "2nd half" };
     const picks = (S.god?.picks || []).filter((p) => S.market === "all" || p.market === S.market);
     const body = S.godLoading ? `<div class="skel"></div><div class="skel"></div>`
       : S.godError ? `<section class="card error-box"><p class="warn">${esc(S.godError)}</p><button class="btn" type="button" data-gm-reload>Try again</button></section>`
@@ -137,7 +151,7 @@
         ${honesty}
         <label class="gm-slider"><span>Minimum confidence <b id="gm-th">${S.threshold}%</b></span>
           <input type="range" min="60" max="90" step="1" value="${S.threshold}" id="gm-threshold"></label>
-        <div class="sports gm-markets">${markets.map((m) => `<button type="button" class="chip" data-gm-market="${esc(m)}" aria-pressed="${S.market === m}">${m === "all" ? "All markets" : esc(m)}</button>`).join("")}</div>
+        <div class="sports gm-markets">${markets.map((m) => `<button type="button" class="chip" data-gm-market="${esc(m)}" aria-pressed="${S.market === m}">${m === "all" ? "All markets" : esc(chipName[m] || m)}</button>`).join("")}</div>
         <p class="muted">${S.god ? `${S.god.count} picks at ${S.threshold}%+ · showing ${Math.min(picks.length, 80)}` : ""}</p>
         ${S.ai ? `<p class="gm-trained">RDK AI · trained on <b>${Number(S.ai.total_matches || 0).toLocaleString("en-GB")}</b> matches since ${esc(S.ai.since || "2010")}</p>` : ""}
         ${pushCard()}
@@ -406,11 +420,25 @@
       Promise.all([
         api(`/api/match/${encodeURIComponent(d.sport)}/centre?${new URLSearchParams({ home: d.home, away: d.away })}`).catch(() => null),
         api(`/api/simulate?${simQ}`).catch(() => null),
-      ]).then(([c, sim]) => {
-        S.extras[key] = { html: centreHtml(c) + simHtml(sim) };
+        d.sport === "football" && d.fixture ? api(`/api/match/football/factors?${new URLSearchParams({ fixture_id: d.fixture })}`).catch(() => null) : Promise.resolve(null),
+      ]).then(([c, sim, fac]) => {
+        S.extras[key] = { html: factorsHtml(fac) + centreHtml(c) + simHtml(sim) };
         document.querySelectorAll(".pro-extra").forEach((x) => { if (extraKey(x.dataset) === key) x.innerHTML = S.extras[key].html; });
       });
     });
+  }
+  function factorsHtml(f) {
+    if (!f || !f.available || !(f.groups || []).length) return "";
+    const v = (x, u) => (x == null ? "–" : `${typeof x === "number" ? x.toLocaleString("en-GB") : esc(x)}${u && u !== "" ? ` ${esc(u)}` : ""}`);
+    const wx = f.weather ? `<p class="muted">Forecast at the ground: ${f.weather.rain_mm != null ? `${num(f.weather.rain_mm, 1)} mm rain · ` : ""}${f.weather.wind_kmh != null ? `wind ${num(f.weather.wind_kmh, 0)} km/h · ` : ""}${f.weather.temp_max != null ? `${num(f.weather.temp_min, 0)}–${num(f.weather.temp_max, 0)}°C` : ""}</p>` : "";
+    const groups = f.groups.map((g) => `<details class="factor-group"${g.used ? " open" : ""}><summary><span>${esc(g.name)}</span><small class="${g.used ? "used" : "ctx"}">${g.used ? "used by RDK AI" : "context only"}</small></summary>
+      ${g.rows.map((r) => r.match_level
+        ? `<div class="market"><span>${esc(r.label)}</span><b>${v(r.away, r.unit)}</b></div>`
+        : `<div class="factor-row"><span>${esc(r.label)}</span><b>${v(r.home, r.unit)}</b><b>${v(r.away, r.unit)}</b></div>`).join("")}</details>`).join("");
+    return `<div class="factors"><p class="kicker">Factors</p>
+      <div class="factor-row head"><span></span><b>${esc(f.home)}</b><b>${esc(f.away)}</b></div>
+      ${f.referee ? `<p class="muted">Referee: ${esc(f.referee)}</p>` : ""}${wx}${groups}
+      <p class="muted">${esc(f.note || "")}</p></div>`;
   }
   function formStrip(team) {
     if (!team?.last10?.length) return "";
@@ -610,4 +638,7 @@
   subscribePush(false).catch(() => {});
   autoSettle();
   setInterval(loadAlerts, 10 * 60 * 1000);
+  // Fresh picks without reloading: every 5 minutes while open, and when the server finishes loading.
+  setInterval(() => { if (document.visibilityState === "visible" && document.querySelector(".gm-hero")) loadGod(true); }, 5 * 60 * 1000);
+  window.addEventListener("rdk:fresh", () => { if (S.god || document.querySelector(".gm-hero")) loadGod(true); });
 })();

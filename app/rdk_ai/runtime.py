@@ -13,6 +13,7 @@ import threading
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from app.rdk_ai.context import GROUPS, SETPIECE_FEATURES, FootballContext
 from app.rdk_ai.features import TeamState
 
 log = logging.getLogger("rdk.ai")
@@ -44,6 +45,8 @@ class RdkAI:
         self.lock = threading.Lock()
         self.ready = False
         self.stats = load_stats()
+        self.context: FootballContext | None = None
+        self.espn_rows: list[dict] = []
 
     # -------------------------------------------------------------- loading
     def _bundle(self, sport: str) -> dict | None:
@@ -75,6 +78,7 @@ class RdkAI:
                 st.update(m["home"], m["away"], when, float(m["hg"]), float(m["ag"]), hst=m.get("hst"), ast=m.get("ast"),
                           league=m.get("competition", ""))
             states["football"] = st
+            self.context = self._build_context(football.matches)
         for sid in GENERIC_SPORTS:
             sport = sports.get(sid)
             if sport is None or not self._bundle(sid):
@@ -98,22 +102,80 @@ class RdkAI:
             self.ready = True
         log.info("RDK AI ready for: %s", ", ".join(states) or "none")
 
+    def _build_context(self, matches: list[dict]) -> FootballContext | None:
+        try:
+            ctx = FootballContext()
+            # Only recent seasons: the table, referee and form factors need a few
+            # seasons at most, and a shorter replay keeps memory low on the free plan.
+            cutoff = date(date.today().year - 3, 7, 1)
+            recent = [m for m in matches if (_as_date(m["date"]) or cutoff) >= cutoff]
+            keys = {(_as_date(m["date"]), m["home"]) for m in recent} | {(_as_date(m["date"]), m["away"]) for m in recent}
+            if self.espn_rows:
+                ctx.add_espn(self.espn_rows, keys)
+                ctx.sort_late()
+            for m in recent:
+                g = self._game(m)
+                if g:
+                    ctx.update(g)
+            return ctx
+        except Exception as exc:  # noqa: BLE001
+            log.warning("context build failed: %s", exc)
+            return None
+
+    @staticmethod
+    def _game(m: dict) -> dict | None:
+        when = _as_date(m["date"])
+        if when is None or m.get("hg") is None:
+            return None
+        return {"date": when, "league": m.get("competition", ""), "season": m.get("season", ""), "home": m["home"],
+                "away": m["away"], "hs": float(m["hg"]), "as": float(m["ag"]), "referee": m.get("referee", ""),
+                "hthg": m.get("hthg"), "htag": m.get("htag"), "hc": m.get("hc"), "ac": m.get("ac"),
+                "hy": m.get("hy"), "ay": m.get("ay"), "hr": m.get("hr"), "ar": m.get("ar")}
+
+    def set_espn(self, rows: list[dict], sports: dict) -> None:
+        self.espn_rows = rows
+        football = sports.get("football")
+        if football is not None and getattr(football, "matches", None):
+            self.context = self._build_context(football.matches)
+
+    def context_features(self, home: str, away: str, when: date, league: str, *, season: str = "",
+                         referee: str = "", wx=None) -> dict | None:
+        if self.context is None:
+            return None
+        g = {"home": home, "away": away, "date": when, "league": league, "season": season or _season_of(when),
+             "referee": referee, "wx": wx}
+        return self.context.features(g)
+
     # -------------------------------------------------------------- scoring
-    def football(self, home: str, away: str, when: date, *, odds=None, over_odds=None, league: str = "") -> dict | None:
+    def football(self, home: str, away: str, when: date, *, odds=None, over_odds=None, league: str = "",
+                 referee: str = "", wx=None, season: str = "") -> dict | None:
         st = self.states.get("football")
         bundle = self._bundle("football")
         if st is None or not bundle:
             return None
         if st.games.get(home, 0) < 3 or st.games.get(away, 0) < 3:
             return None
-        x = [st.features(home, away, when, odds=odds, over_odds=over_odds, league=league)]
+        base = st.features(home, away, when, odds=odds, over_odds=over_odds, league=league)
+        groups = bundle.get("context_groups") or []
+        extra_names = bundle.get("extra_features") or []
+        nan = float("nan")
+        cf = self.context_features(home, away, when, league, season=season, referee=referee, wx=wx) if (groups or extra_names) else None
+        ctx_vals = [(cf or {}).get(n, nan) for g in groups for n in GROUPS[g]]
+        x = [base + ctx_vals]
         models = bundle["models"]
         result = models["result"].predict_proba(x)[0]
         out = {"home": float(result[0]), "draw": float(result[1]), "away": float(result[2])}
         for key in ("over25", "over15", "btts"):
             if key in models:
                 out[key] = float(models[key].predict_proba(x)[0][1])
+        if extra_names:
+            n_main = len(base) + len(ctx_vals)
+            xs = [x[0] + [(cf or {}).get(n, nan) for n in extra_names[n_main:]]]
+            for key in ("corners_o95", "corners_o105", "cards_o35", "cards_o45", "fh_o05", "fh_o15", "sh_o15"):
+                if key in models:
+                    out[key] = float(models[key].predict_proba(xs)[0][1])
         out["priced"] = bool(odds)
+        out["context"] = cf
         return out
 
     def generic(self, sport: str, home: str, away: str, when: date, *, neutral: bool = False, odds=None) -> float | None:
@@ -136,6 +198,11 @@ class RdkAI:
             "sports": sports,
             "notes": self.stats.get("notes", []),
         }
+
+
+def _season_of(when: date) -> str:
+    start = when.year if when.month >= 7 else when.year - 1
+    return f"{start % 100:02d}{(start + 1) % 100:02d}"
 
 
 RDK = RdkAI()

@@ -7,16 +7,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
 from app.access import Gate, enforce, install_log_redaction, launch_start_url, resolve_access_hash
 from app.config import settings
 from app.errors import PredictError
-from app import push
+from app import live, push, snapshot, storage
+from app.godmode import load_cached as load_cached_candidates
 from app.chat import answer as chat_answer
-from app.godmode import candidates, god_mode, log_picks, match_centre, odds_moves, settle, simulate, snapshot_odds, tracker, value_bets
+from app.godmode import football_factors, candidates, god_mode, log_picks, match_centre, odds_moves, settle, simulate, snapshot_odds, tracker, value_bets
 from app.hub import Hub
 from app.rdk_ai.runtime import RDK
 from app.schema import FixtureOut, Health, Prediction, SportInfo
@@ -71,6 +72,12 @@ def create_app(
             import asyncio
 
             async def _warm() -> None:
+                # Restore the last saved responses and God Mode list first (a second
+                # or two), so the app shows data immediately while sports data loads.
+                try:
+                    await asyncio.to_thread(_restore)
+                except Exception:
+                    log.exception("snapshot restore failed")
                 try:
                     await asyncio.to_thread(hub.load)
                 except Exception:
@@ -92,12 +99,32 @@ def create_app(
                     except Exception:
                         log.exception("background cycle failed")
 
+            async def _tick() -> None:
+                # Light jobs: live scores, saving the response snapshot, self keep-alive.
+                import time as _time
+
+                last_save = last_ping = _time.time()
+                while True:
+                    await asyncio.sleep(15)
+                    try:
+                        if live.due():
+                            await asyncio.to_thread(live.poll)
+                        if hub.loaded and _time.time() - last_save > 180:
+                            last_save = _time.time()
+                            await asyncio.to_thread(snapshot.save)
+                        if _time.time() - last_ping > 240:
+                            last_ping = _time.time()
+                            await asyncio.to_thread(_self_ping)
+                    except Exception:
+                        log.exception("tick failed")
+
             app.state.refresh = asyncio.create_task(_warm())
             app.state.watch = asyncio.create_task(_watch())
+            app.state.tick = asyncio.create_task(_tick())
         else:
             hub.loaded = True
         yield
-        for name in ("refresh", "watch"):
+        for name in ("refresh", "watch", "tick"):
             task = getattr(app.state, name, None)
             if task:
                 task.cancel()
@@ -116,6 +143,30 @@ def create_app(
     )
     app.state.hub = hub
     app.state.gate = gate
+
+    @app.middleware("http")
+    async def last_known(request: Request, call_next):
+        # Registered before owner_gate, so it runs inside the gate (only for the owner).
+        path = request.url.path
+        if request.method != "GET" or not snapshot.cacheable(path):
+            return await call_next(request)
+        key = snapshot.key_for(path, request.url.query)
+        if not hub.loaded:
+            hit = snapshot.get(key)
+            if hit is not None:
+                return Response(hit[1], media_type="application/json",
+                                headers={"X-RDK-Stale": "1", "X-RDK-Snapshot-At": str(int(hit[0])), "Cache-Control": "no-store"})
+            return await call_next(request)
+        response = await call_next(request)
+        if response.status_code != 200 or "application/json" not in response.headers.get("content-type", ""):
+            return response
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        try:
+            snapshot.put(key, body.decode())
+        except Exception:  # noqa: BLE001
+            pass
+        headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
+        return Response(body, status_code=200, headers=headers, media_type="application/json")
 
     @app.middleware("http")
     async def owner_gate(request: Request, call_next):
@@ -184,6 +235,25 @@ def create_app(
             },
         )
 
+    @app.get("/healthz", include_in_schema=False)
+    def healthz() -> dict:
+        # Tiny public endpoint for keep-alive pings.
+        return {"ok": True, "loaded": hub.loaded}
+
+    @app.get("/api/live")
+    def live_route() -> dict:
+        return live.view()
+
+    @app.get("/api/status")
+    def status_route() -> dict:
+        from app import weather
+        from app.integrations import api_football, odds_api
+
+        return {"data_loaded": hub.loaded, "loaded_at": hub.loaded_at, "refreshing": hub._refreshing,
+                "storage": storage.status(), "snapshot": {"responses": snapshot.count()},
+                "live": live.status(), "odds_api": odds_api.status(), "api_football": api_football.status(),
+                "weather": weather.status()}
+
     @app.get("/health", response_model=Health)
     @app.get("/api/health", response_model=Health)
     def health() -> dict:
@@ -242,14 +312,12 @@ def create_app(
 
     @app.get("/api/godmode")
     def godmode_route(threshold: float = Query(0.70, ge=0.5, le=0.95), days: int = Query(7, ge=1, le=14)) -> dict:
-        _ready(hub)
         out = god_mode(hub, threshold, days)
         out["ai"] = {"total_matches": RDK.summary()["total_matches"], "live_sports": sorted(RDK.states)}
         return out
 
     @app.get("/api/value")
     def value_route(min_edge: float = Query(0.03, ge=0.0, le=1.0)) -> dict:
-        _ready(hub)
         return value_bets(hub, min_edge)
 
     @app.get("/api/odds/moves")
@@ -268,6 +336,11 @@ def create_app(
     def match_centre_route(sport_id: str, home: str, away: str) -> dict:
         _ready(hub)
         return match_centre(hub, sport_id, home, away)
+
+    @app.get("/api/match/football/factors")
+    def factors_route(fixture_id: str) -> dict:
+        _ready(hub)
+        return football_factors(hub, fixture_id)
 
     @app.get("/api/simulate")
     def simulate_route(sport: str, fixture_id: str | None = None, home: str | None = None, away: str | None = None,
@@ -320,21 +393,54 @@ def create_app(
 
 def _ready(hub: Hub) -> None:
     if not hub.loaded:
-        raise HTTPException(status_code=503, detail="Warming up: loading free sports data. Try again in a minute.", headers={"Retry-After": "30"})
+        raise HTTPException(status_code=503, detail="Updating data. This refreshes by itself.", headers={"Retry-After": "30"})
+
+
+def _restore() -> None:
+    storage.init()
+    snapshot.load()
+    n = load_cached_candidates()
+    log.info("restored %s God Mode candidates; storage %s", n, storage.status()["backend"])
+
+
+def _self_ping() -> None:
+    """Keep the free instance awake between outside pings (Render sleeps after 15 idle minutes).
+
+    Uses the public URL so the request counts as inbound traffic. A 401 would be fine too;
+    /healthz is public."""
+    import os
+
+    import httpx
+
+    base = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+    if not base:
+        return
+    try:
+        httpx.get(f"{base}/healthz", timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        log.info("self ping failed: %s", type(exc).__name__)
 
 
 def _background_cycle(hub: Hub) -> None:
+    try:
+        from app.integrations import api_football, odds_api
+
+        odds_api.refresh()
+        api_football.check_plan()
+    except Exception:  # noqa: BLE001
+        log.exception("integrations refresh failed")
     snapshot_odds(hub)
     cands = candidates(hub, force=True)
     log_picks([c for c in cands if c["probability"] >= 0.70 and c["key"] != "draw"])
     settle(hub)
     push.check_alerts(cands)
+    snapshot.save()
 
 
 def _sport(hub: Hub, sport_id: str):
     sport = hub.get(sport_id)
     if sport is None and not hub.loaded:
-        raise HTTPException(status_code=503, detail="Warming up: loading free sports data. Try again in a minute.", headers={"Retry-After": "30"})
+        raise HTTPException(status_code=503, detail="Updating data. This refreshes by itself.", headers={"Retry-After": "30"})
     if sport is None:
         known = ", ".join(hub.snapshot()) or "none loaded"
         raise HTTPException(status_code=404, detail=f"Unknown sport '{sport_id}'. Loaded: {known}.")
