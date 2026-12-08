@@ -106,7 +106,6 @@
     if (!S.god && window.RDKCache) { const saved = window.RDKCache.get(gPath); if (saved) { S.god = saved; silent = true; } }
     if (!silent || !S.god) { S.godLoading = !S.god; }
     S.godError = null; rerender();
-    if (S.god && window.RDKUpdating) document.body.classList.add("is-updating");
     try {
       const [g, ai] = await Promise.all([
         api(`/api/godmode?threshold=${S.threshold / 100}&days=7`),
@@ -115,7 +114,8 @@
       S.god = g; S.ai = ai;
     } catch (e) { if (!S.god) S.godError = e.message; }
     S.godLoading = false; rerender();
-    if (window.RDKUpdating) window.RDKUpdating(Boolean(S.god?.building || S.god?.stale));
+    if (window.RDKUpdating && (S.god?.building || S.god?.stale)) window.RDKUpdating(true);
+    else if (window.RDKUpdating) window.RDKUpdating(false);
     if (S.god?.building || S.god?.stale) { clearTimeout(S.godTimer); S.godTimer = setTimeout(() => { if (window.RDKApp && document.querySelector(".gm-hero")) loadGod(true); }, 15000); }
   }
   function aiStats() {

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from app.config import settings
 
-ASSET_V = "6"  # bump with sw.js CACHE when static files change
+ASSET_V = "7"  # bump with sw.js CACHE when static files change
 
 
 def render_index(splashes: list[tuple[int, int, int, int, int]]) -> str:

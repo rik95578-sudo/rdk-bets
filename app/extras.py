@@ -21,6 +21,7 @@ import httpx
 log = logging.getLogger("rdk.extras")
 UA = {"User-Agent": "RDK-BETS/1.0", "Accept-Encoding": "gzip"}
 _cache: dict[str, tuple[float, object]] = {}
+MEMORY_GUARD_MB = 430
 _lock = threading.Lock()
 
 
@@ -29,6 +30,11 @@ def _cached(name: str, ttl: float, fn):
         hit = _cache.get(name)
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
+    from app.memtrim import rss_mb
+
+    if rss_mb() > MEMORY_GUARD_MB:
+        # Optional panels never risk the 512 MB limit: serve the last copy or skip for now.
+        return hit[1] if hit else {"error": "skipped for now to protect memory on the free server; try again in a few minutes"}
     try:
         value = fn()
     except Exception as exc:  # noqa: BLE001
@@ -79,13 +85,18 @@ def polymarket() -> list[dict]:
         with httpx.Client(timeout=20, headers=UA) as c:
             for tag in POLY_TAGS:
                 try:
+                    # Server-side date window and small pages: the event objects are large,
+                    # and the free instance only has 512 MB.
                     r = c.get("https://gamma-api.polymarket.com/events",
-                              params={"tag_slug": tag, "closed": "false", "limit": 200})
+                              params={"tag_slug": tag, "closed": "false", "limit": 50,
+                                      "end_date_min": (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                      "end_date_max": (now + timedelta(days=8)).strftime("%Y-%m-%dT%H:%M:%SZ")})
                     r.raise_for_status()
                     events = r.json()
                 except Exception as exc:  # noqa: BLE001
                     log.info("polymarket %s: %s", tag, exc)
                     continue
+                del r
                 for e in events if isinstance(events, list) else []:
                     title = e.get("title") or ""
                     if " vs" not in title or " - " in title or "Series" in title:
@@ -113,6 +124,10 @@ def polymarket() -> list[dict]:
                                      "volume": m.get("volumeNum") or m.get("volume"),
                                      "url": f"https://polymarket.com/event/{e.get('slug')}"})
                         break
+                del events
+        from app.memtrim import trim
+
+        trim()
         return rows
     out = _cached("polymarket", 1200, fetch)
     return out if isinstance(out, list) else []

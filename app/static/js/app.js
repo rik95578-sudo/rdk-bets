@@ -36,8 +36,12 @@ const LSC = {
 window.RDKCache = LSC;
 let readyTimer = null;
 let inflight = 0;
+let serverStale = false;
+// on=true: the server is still loading (stale snapshot or 503) until /healthz says loaded.
+// on=false: just re-evaluate (background requests finishing).
 function setUpdating(on) {
-  document.body.classList.toggle("is-updating", Boolean(on) || inflight > 0);
+  if (on) serverStale = true;
+  document.body.classList.toggle("is-updating", serverStale || inflight > 0);
   if (on && !readyTimer) {
     readyTimer = setInterval(async () => {
       try {
@@ -45,7 +49,8 @@ function setUpdating(on) {
         const j = await r.json();
         if (j.loaded) {
           clearInterval(readyTimer); readyTimer = null;
-          document.body.classList.remove("is-updating");
+          serverStale = false;
+          document.body.classList.toggle("is-updating", inflight > 0);
           window.dispatchEvent(new Event("rdk:fresh"));
         }
       } catch { /* offline: keep showing the saved data */ }

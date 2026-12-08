@@ -70,25 +70,39 @@ def recent(days: int = 70) -> list[dict]:
     folder.mkdir(parents=True, exist_ok=True)
     today = date.today()
 
+    from app import storage
+
     def one(day: date) -> list[dict]:
         path = folder / f"{day:%Y%m%d}.json.gz"
-        if path.exists() and day < today - timedelta(days=3):
+        settled = day < today - timedelta(days=3)
+        if path.exists() and settled:
             try:
                 return json.loads(gzip.decompress(path.read_bytes()))
             except Exception:  # noqa: BLE001
                 pass
+        if settled and storage.enabled():
+            # Past days never change: the compact rows are kept in the database so a
+            # restart (Render wipes the disk) doesn't download the big scoreboards again.
+            saved = storage.read(f"espn_soccer_{day:%Y%m%d}.json", None)
+            if isinstance(saved, list):
+                return saved
         try:
             r = httpx.get(URL.format(d=f"{day:%Y%m%d}"), timeout=20, headers={"User-Agent": "RDK-BETS/1.0"})
             r.raise_for_status()
-            rows = [c for c in (compact(e) for e in r.json().get("events", [])) if c]
+            events = r.json().get("events", [])
+            del r
+            rows = [c for c in (compact(e) for e in events) if c]
+            del events
             path.write_bytes(gzip.compress(json.dumps(rows).encode()))
+            if settled and storage.enabled():
+                storage.write(f"espn_soccer_{day:%Y%m%d}.json", rows)
             return rows
         except Exception as exc:  # noqa: BLE001
             log.info("espn %s failed: %s", day, exc)
             return []
 
     out: list[dict] = []
-    with ThreadPoolExecutor(2) as pool:  # each day is a few MB of JSON; keep peak memory low
+    with ThreadPoolExecutor(1) as pool:  # each day is several MB of JSON; one at a time keeps memory low
         for rows in pool.map(one, [today - timedelta(days=i) for i in range(days, -1, -1)]):
             out.extend(rows)
     return out

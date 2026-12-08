@@ -1,9 +1,9 @@
-const CACHE = "rdk-bets-shell-v6";
+const CACHE = "rdk-bets-shell-v7";
 const SHELL = [
   "/offline.html",
-  "/static/css/app.css?v=6",
-  "/static/js/app.js?v=6",
-  "/static/js/pro.js?v=6",
+  "/static/css/app.css?v=7",
+  "/static/js/app.js?v=7",
+  "/static/js/pro.js?v=7",
   "/static/fonts/inter-latin-400-normal.woff2",
   "/static/fonts/inter-latin-600-normal.woff2",
   "/static/fonts/inter-latin-700-normal.woff2",

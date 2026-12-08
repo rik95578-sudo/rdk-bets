@@ -71,7 +71,7 @@ class Hub:
             from app.espn_soccer import recent
             from app.rdk_ai.runtime import RDK
 
-            rows = recent(days=40)
+            rows = recent(days=32)
             RDK.set_espn(rows, sports)
             log.info("ESPN context added: %s matches", len(rows))
             del rows
