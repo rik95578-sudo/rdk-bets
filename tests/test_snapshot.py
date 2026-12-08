@@ -24,7 +24,7 @@ def test_snapshot_served_while_loading_and_recorded_when_loaded(monkeypatch):
 
 def test_key_strips_access_key_and_sorts():
     assert snapshot.key_for("/api/godmode", "threshold=0.7&days=7&key=secret") == "/api/godmode?days=7&threshold=0.7"
-    assert not snapshot.cacheable("/api/live") and snapshot.cacheable("/api/value")
+    assert not snapshot.cacheable("/api/live") and snapshot.cacheable("/api/tracker")
 
 
 def test_snapshot_save_and_load_roundtrip(monkeypatch, tmp_path):

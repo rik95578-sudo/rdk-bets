@@ -19,7 +19,7 @@
     ai: null,
     tool: LS.get("rdk_tool", "value"),
     minEdge: LS.get("rdk_min_edge", 3),
-    value: null, moves: null, tracker: null,
+    value: null, moves: null, tracker: null, scan: null, sharp: null, pm: null, sd: {}, sdTab: "nba", scanTab: "corners",
     chat: LS.get("rdk_chat", []),
     chatBusy: false,
     call: false,
@@ -90,6 +90,7 @@
         <div><span>Best price</span><b>${num(p.best_odds)}</b></div>
         <div><span>Edge</span><b class="${edgeCls}">${p.edge == null ? "no price" : pct(p.edge, 1)}</b></div>
       </div>
+      ${p.interval ? `<p class="muted pick-foot">Backtest hit rate for picks like this: 95% range ${pct(p.interval[0])}–${pct(p.interval[1])}</p>` : ""}
       <p class="muted pick-foot">${k ? `Kelly (${fractionLabel(settings().fraction)}, cap ${settings().cap}%): <b>${k.stake > 0 ? money(k.stake) : "no bet, no edge"}</b> · ` : ""}${esc(p.source || "")}</p>
       ${showAdd ? `<div class="pick-actions">
         <button type="button" class="btn secondary small" data-acca='${esc(JSON.stringify({ id, sel: p.selection, match: `${p.home} v ${p.away}`, p: p.probability, odds: price || null, fixture_id: p.fixture_id, key: p.key, sport: p.sport }))}'>${inAcca ? "In acca ✓" : "+ Acca"}</button>
@@ -219,12 +220,16 @@
   }
 
   // ---------------------------------------------------------------- Tools
-  const TOOLS = [["value", "Value"], ["moves", "Odds moves"], ["tracker", "Tracker"], ["bank", "Bankroll"], ["acca", "Acca"], ["kelly", "Kelly"], ["about", "About"]];
+  const TOOLS = [["value", "Value"], ["scan", "Scanners"], ["markets", "Sharp & markets"], ["sportsdata", "Sport stats"], ["health", "Model health"], ["moves", "Odds moves"], ["tracker", "Tracker"], ["bank", "Bankroll"], ["acca", "Acca"], ["kelly", "Kelly"], ["about", "About"]];
   function renderTools() {
     const chips = `<div class="sports tool-chips">${TOOLS.map(([id, label]) => `<button type="button" class="chip" data-tool="${id}" aria-pressed="${S.tool === id}">${label}</button>`).join("")}</div>`;
     let body = "";
     if (S.tool === "value") body = renderValue();
     else if (S.tool === "moves") body = renderMoves();
+    else if (S.tool === "scan") body = renderScan();
+    else if (S.tool === "markets") body = renderMarkets();
+    else if (S.tool === "sportsdata") body = renderSportData();
+    else if (S.tool === "health") body = renderHealth();
     else if (S.tool === "tracker") body = renderTracker();
     else if (S.tool === "bank") body = renderBank();
     else if (S.tool === "acca") body = renderAcca();
@@ -248,6 +253,87 @@
     </section>
     ${v.loading ? `<div class="skel"></div>` : v.error ? `<p class="warn">${esc(v.error)}</p>` : (!rows.length && v.building) ? `<section class="card empty"><p class="muted">Crunching this week's prices… open this again in a minute.</p></section>` : rows.length ? rows.map((p) => pickCard(p)).join("") : `<section class="card empty"><p class="muted">No bets at ${S.minEdge}%+ edge right now.</p></section>`}
     ${v.note ? `<p class="muted">${esc(v.note)}</p>` : ""}`;
+  }
+  // ---------------------------------------------------------------- Scanners
+  const SCANS = [["corners", "Corners"], ["cards", "Cards"], ["first_half", "1st half"], ["second_half", "2nd half"], ["asian_handicap", "Asian handicap"], ["over_under", "Over/Under"]];
+  const SCAN_BT = { corners: ["corners_o95", "corners_o105"], cards: ["cards_o35", "cards_o45"], first_half: ["fh_o05", "fh_o15"], second_half: ["sh_o15"] };
+  function renderScan() {
+    loadOnce("scan", "/api/scanners?threshold=0.7");
+    const v = S.scan || {};
+    const chips = `<div class="sports tool-chips">${SCANS.map(([id, l]) => `<button type="button" class="chip" data-scan="${id}" aria-pressed="${S.scanTab === id}">${l}</button>`).join("")}</div>`;
+    const rows = (v.scanners || {})[S.scanTab] || [];
+    const bt = (SCAN_BT[S.scanTab] || []).map((k) => { const b = (v.backtest || {})[k]; if (!b) return ""; return `<div class="stat-row"><span>${esc(k.replace("_o", " over ").replace("5", ".5").replace("corners", "Corners").replace("cards", "Cards").replace("fh", "1st half").replace("sh", "2nd half"))}</span><b>${b.hit_rate_70 == null ? "–" : pct(b.hit_rate_70)}</b><small>${b.picks_70 || 0} picks${b.interval_70 ? ` · 95% ${pct(b.interval_70[0])}–${pct(b.interval_70[1])}` : ""}</small></div>`; }).join("");
+    return `<section class="card"><p class="kicker">Market scanners · 70%+</p><h2 class="tool-h">Every fixture, one market at a time</h2>
+      <p class="muted">Corners, cards and half-time models are RDK AI models kept only because they beat a league-average baseline on unseen seasons. Asian handicap and O/U come from the score grid.</p>${chips}
+      ${bt ? `<div class="gm-stats">${bt}<p class="muted">Backtest hit rate of 70%+ picks on the hold-out season.</p></div>` : ""}</section>
+      ${v.loading ? `<div class="skel"></div>` : v.error ? `<p class="warn">${esc(v.error)}</p>` : rows.length ? rows.map((p) => pickCard(p)).join("") : `<section class="card empty"><p class="muted">Nothing at 70%+ in this market right now.</p></section>`}`;
+  }
+  // ---------------------------------------------------------------- Sharp & prediction markets
+  function renderMarkets() {
+    loadOnce("sharp", "/api/markets/sharp");
+    loadOnce("pm", "/api/markets/prediction");
+    const sh = S.sharp || {}; const pm = S.pm || {};
+    const arb = (sh.arbitrage || []).slice(0, 15).map((a) => `<div class="market"><span>${esc(a.match)} · ${esc(a.market)}<br><small class="muted">${(a.legs || []).map((l) => `${esc(l.selection)} @${num(l.odds)} ${esc(l.book)}`).join(" · ")}</small></span><b class="pos">+${pct(a.profit, 2)}</b></div>`).join("");
+    const mid = (sh.middles || []).slice(0, 15).map((m) => `<div class="market"><span>${esc(m.match)}<br><small class="muted">Over ${esc(m.over?.point)} @${num(m.over?.price)} ${esc(m.over?.book || "")} · Under ${esc(m.under?.point)} @${num(m.under?.price)} ${esc(m.under?.book || "")}</small></span><b>${esc(m.window)} goal window · risk ${pct(m.worst_case_loss, 1)}</b></div>`).join("");
+    const lines = sh.lines || {};
+    const steam = (lines.steam || []).slice(0, 12).map((r) => `<div class="market"><span>${esc(r.selection)} · ${esc(r.market)} · ${r.books} books</span><b class="pos">${pct(r.avg_move, 1)}</b></div>`).join("");
+    const rev = (lines.reverse || []).slice(0, 12).map((r) => `<div class="market"><span>${esc(r.selection)} · ${esc(r.market)}</span><b>Pin ${pct(r.pinnacle_move, 1)} / soft ${pct(r.soft_move, 1)}</b></div>`).join("");
+    const sharp = (sh.sharp_vs_soft || []).slice(0, 15).map((c) => `<div class="market"><span>${esc(c.selection)} · ${esc(c.home)} v ${esc(c.away)}</span><b>Pin ${pct(c.sharp_prob)} · us ${pct(c.probability)}${c.best_odds ? ` · best ${num(c.best_odds)}${c.best_book ? ` (${esc(c.best_book)})` : ""}` : ""}</b></div>`).join("");
+    const pmRows = (pm.rows || []).slice(0, 25).map((r) => `<div class="market"><span>${esc(r.selection)} · ${esc(r.match)} · ${esc(r.market)}</span><b class="${r.diff >= 0 ? "pos" : "neg"}">us ${pct(r.ours)} / ${pct(r.market_prob)}</b></div>`).join("");
+    const st = sh.odds_api || {};
+    return `<section class="card"><p class="kicker">Sharp vs soft · Pinnacle</p>
+      ${sh.loading ? `<div class="skel"></div>` : sharp || `<p class="muted">No Pinnacle prices matched yet. The Odds API refreshes a few leagues a day within the free 500 credits.</p>`}
+      <p class="muted">Odds API credits left this month: <b>${st.remaining ?? "–"}</b>${st.error ? ` · ${esc(st.error)}` : ""}</p></section>
+      <section class="card"><p class="kicker">Arbitrage (sure bets)</p>${arb || `<p class="muted">No arbitrage right now. These close within minutes and books limit accounts that take them.</p>`}</section>
+      <section class="card"><p class="kicker">Middles (totals)</p>${mid || `<p class="muted">No middles under 6% cost right now.</p>`}</section>
+      <section class="card"><p class="kicker">Steam moves · last 48h</p>${steam || `<p class="muted">${esc(lines.note || "No steam yet.")}</p>`}
+      <p class="kicker">Sharp vs soft divergence (reverse-line proxy)</p>${rev || `<p class="muted">None yet.</p>`}</section>
+      <section class="card"><p class="kicker">Prediction markets · Polymarket & Kalshi</p>
+      ${pm.loading ? `<div class="skel"></div>` : pmRows || `<p class="muted">No matching games right now.</p>`}
+      <p class="muted">${esc(pm.note || "")} Polymarket games: ${pm.polymarket_events ?? "–"} · Kalshi: ${esc(String(pm.kalshi ?? "–"))}</p></section>`;
+  }
+  // ---------------------------------------------------------------- Sport stats
+  const SD = [["nba", "NBA four factors"], ["nhl", "NHL Corsi/Fenwick"], ["mlb", "MLB starters & parks"], ["f1", "Formula 1"]];
+  function renderSportData() {
+    const tab = S.sdTab;
+    if (!S.sd[tab]) { S.sd[tab] = { loading: true }; api(`/api/sportsdata/${tab}`).then((r) => { S.sd[tab] = r; }).catch((e) => { S.sd[tab] = { error: e.message }; }).finally(rerender); }
+    const d = S.sd[tab] || {};
+    const chips = `<div class="sports tool-chips">${SD.map(([id, l]) => `<button type="button" class="chip" data-sd="${id}" aria-pressed="${tab === id}">${l}</button>`).join("")}</div>`;
+    const table = (head, rows) => `<div class="tbl-wrap"><table class="tbl"><thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+    const f3 = (x, n = 3) => (x == null ? "–" : Number(x).toFixed(n));
+    let body = "";
+    if (d.loading) body = `<div class="skel"></div>`;
+    else if (d.error) body = `<p class="warn">${esc(d.error)}</p>`;
+    else if (tab === "nba") body = table(["Team", "Net", "Off", "Def", "Pace", "eFG%", "TOV%", "ORB", "FTr"], (d.teams || []).map((t) => `<tr><td>${esc(t.team)}</td><td>${f3(t.net_rtg, 1)}</td><td>${f3(t.off_rtg, 1)}</td><td>${f3(t.def_rtg, 1)}</td><td>${f3(t.pace, 1)}</td><td>${f3(t.efg)}</td><td>${f3(t.tov_pct)}</td><td>${f3(t.orb_pg, 1)}</td><td>${f3(t.ft_rate)}</td></tr>`));
+    else if (tab === "nhl") body = table(["Team", "GP", "Corsi%", "Fenwick%", "CF% close", "PDO", "GF%"], (d.teams || []).map((t) => `<tr><td>${esc(t.team)}</td><td>${t.gp ?? "–"}</td><td>${pct(t.corsi_pct, 1)}</td><td>${pct(t.fenwick_pct, 1)}</td><td>${pct(t.corsi_close_pct, 1)}</td><td>${f3(t.pdo)}</td><td>${pct(t.goals_for_pct, 1)}</td></tr>`));
+    else if (tab === "mlb") body = ((d.games || []).length ? table(["Game", "Away SP (FIP)", "Home SP (FIP)"], d.games.map((g) => `<tr><td>${esc(g.away)} @ ${esc(g.home)}</td><td>${esc(g.away_pitcher || "TBD")} (${f3(g.away_fip, 2)})</td><td>${esc(g.home_pitcher || "TBD")} (${f3(g.home_fip, 2)})</td></tr>`)) : "")
+      + ((d.park_factors || []).length ? `<p class="kicker">Park factors · runs at home vs away, last 3 seasons</p>` + table(["Team", "Park factor", "Home games"], d.park_factors.map((r) => `<tr><td>${esc(r.team)}</td><td>${f3(r.park_factor)}</td><td>${r.home_games}</td></tr>`)) : "");
+    else if (tab === "f1") body = `${d.next_race ? `<p><b>Next:</b> ${esc(d.next_race.name)} · ${esc(d.next_race.date)} · ${esc(d.next_race.circuit)}</p>` : `<p class="muted">Season finished: no next race scheduled.</p>`}${d.last_winner ? `<p class="muted">Last winner: ${esc(d.last_winner)}</p>` : ""}`
+      + table(["#", "Driver", "Team", "Pts", "Wins", "Win chance*"], (d.drivers || []).slice(0, 20).map((r) => `<tr><td>${r.pos}</td><td>${esc(r.driver)}</td><td>${esc(r.team || "")}</td><td>${r.points}</td><td>${r.wins}</td><td>${pct(r.win_chance, 1)}</td></tr>`));
+    return `<section class="card"><p class="kicker">Sport stats · free official feeds</p>${chips}${body}
+      <p class="muted">${esc(d.note || "")}${d.source ? ` Source: ${esc(d.source)}.` : ""} Display only: not yet inputs to RDK AI.</p></section>`;
+  }
+  // ---------------------------------------------------------------- Model health
+  function renderHealth() {
+    if (!S.ai) { api("/api/ai/summary").then((r) => { S.ai = r; rerender(); }).catch(() => {}); return `<div class="skel"></div>`; }
+    const f = (S.ai.sports?.football?.report) || {};
+    const fs = f.feature_selection || {};
+    const groups = Object.entries(fs.groups || {}).map(([g, v]) => `<div class="stat-row"><span>${esc(g)}</span><b class="${v.kept ? "pos" : "neg"}">${v.kept ? "kept" : "dropped"}</b><small>Δ log loss ${v.mean_delta > 0 ? "+" : ""}${Number(v.mean_delta).toFixed(5)}</small></div>`).join("");
+    const b = f.result_before_context || {}; const a = f.result || {};
+    const dd = f.drawdown_result_70_avg_odds || {}; const dv = f.drawdown_value_5pct || {};
+    const decay = (f.edge_decay_result_70 || []).map((m) => `<div class="gcol"><i style="height:${Math.min(60, Math.abs(m.roi) * 400)}px;background:${m.roi >= 0 ? "#34c759" : "#e5484d"}"></i><span>${esc(m.month.slice(2))}</span></div>`).join("");
+    const clv = Object.entries(f.clv_by_league || {}).sort((x, y) => y[1].mean_clv - x[1].mean_clv).map(([lg, v]) => `<div class="stat-row"><span>${esc(lg)}</span><b class="${v.mean_clv >= 0 ? "pos" : "neg"}">${pct(v.mean_clv, 2)}</b><small>${v.n} bets</small></div>`).join("");
+    const extra = Object.entries(f.extra_markets || {}).map(([k, v]) => `<div class="stat-row"><span>${esc(k)}</span><b>${Number(v.model?.log_loss).toFixed(4)}</b><small>baseline ${Number(v.baseline?.log_loss).toFixed(4)} · ${v.kept ? "kept" : "dropped"}</small></div>`).join("");
+    return `<section class="card gm-stats"><p class="kicker">Factors test · rolling-origin validation</p>
+      <p class="muted">Each factor group was added to the model and kept only if it lowered log loss on average over three validation seasons (2022/23–2024/25) with at most one worse season. Hold-out season never used for the choice.</p>${groups}
+      <p class="muted">Hold-out season: log loss ${Number(b.log_loss).toFixed(4)} → <b>${Number(a.log_loss).toFixed(4)}</b>, accuracy ${pct(b.accuracy, 1)} → <b>${pct(a.accuracy, 1)}</b>, 70%+ hit rate ${pct(b.hit_rate_70, 1)} (${b.picks_70}) → <b>${pct(a.hit_rate_70, 1)}</b> (${a.picks_70}).</p></section>
+      <section class="card gm-stats"><p class="kicker">Corners, cards & halves models vs baseline (log loss, lower is better)</p>${extra}</section>
+      <section class="card gm-stats"><p class="kicker">Drawdown & stress test (1-unit stakes)</p>
+      <div class="stat-row"><span>70%+ results, avg odds</span><b>${dd.max_drawdown_units ?? "–"}u</b><small>worst run ${dd.longest_losing_run ?? "–"} · p95 shuffled ${dd.stress_drawdown_p95_units ?? "–"}u · ROI ${pct(dd.roi, 1)}</small></div>
+      <div class="stat-row"><span>Every 5%+ edge, best odds</span><b>${dv.max_drawdown_units ?? "–"}u</b><small>worst run ${dv.longest_losing_run ?? "–"} · p95 shuffled ${dv.stress_drawdown_p95_units ?? "–"}u · ROI ${pct(dv.roi, 1)}</small></div>
+      <p class="muted">Stress test reshuffles the bet order 2,000 times to show how deep a losing spell can get by chance alone.</p></section>
+      <section class="card gm-stats"><p class="kicker">Edge decay · monthly ROI of 70%+ picks</p><div class="gchart">${decay}</div><p class="muted">Green = profit month, red = loss. No steady upward trend: the edge over the market is small and noisy.</p></section>
+      <section class="card gm-stats"><p class="kicker">Closing-line value by league</p>${clv}<p class="muted">Positive CLV = we got a better price than the closing line, the best long-run sign of skill.</p></section>`;
   }
   function renderMoves() {
     loadOnce("moves", "/api/odds/moves");
@@ -576,7 +662,9 @@
     const t = e.target;
     const m = t.closest("[data-gm-market]"); if (m) { S.market = m.dataset.gmMarket; rerender(); return; }
     if (t.closest("[data-gm-reload]")) { loadGod(); return; }
-    const tool = t.closest("[data-tool]"); if (tool) { S.tool = tool.dataset.tool; LS.set("rdk_tool", S.tool); if (S.tool === "tracker") S.tracker = null; if (S.tool === "moves") S.moves = null; if (S.tool === "bank") autoSettle(); rerender(); return; }
+    const scan = t.closest("[data-scan]"); if (scan) { S.scanTab = scan.dataset.scan; rerender(); return; }
+    const sd = t.closest("[data-sd]"); if (sd) { S.sdTab = sd.dataset.sd; rerender(); return; }
+    const tool = t.closest("[data-tool]"); if (tool) { S.tool = tool.dataset.tool; LS.set("rdk_tool", S.tool); if (S.tool === "tracker") S.tracker = null; if (S.tool === "moves") S.moves = null; if (S.tool === "markets") { S.sharp = null; S.pm = null; } if (S.tool === "scan") S.scan = null; if (S.tool === "bank") autoSettle(); rerender(); return; }
     const acca = t.closest("[data-acca]");
     if (acca) {
       const leg = JSON.parse(acca.dataset.acca); let L = legs();

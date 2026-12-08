@@ -21,7 +21,8 @@ log = logging.getLogger("rdk.snapshot")
 NAME = "api_snapshot.json"
 MAX_ENTRIES = 900
 MAX_BYTES = 4_000_000
-SKIP = ("/api/live", "/api/push/", "/api/alerts", "/api/chat", "/api/refresh", "/api/status")
+# God Mode and value bets restore their own saved list (godmode.load_cached), so they are not snapshotted here.
+SKIP = ("/api/godmode", "/api/value", "/api/live", "/api/push/", "/api/alerts", "/api/chat", "/api/refresh", "/api/status")
 _lock = threading.Lock()
 _data: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
 _dirty = {"flag": False, "saved": 0.0}

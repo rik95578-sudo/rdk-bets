@@ -252,7 +252,7 @@ def create_app(
         return {"data_loaded": hub.loaded, "loaded_at": hub.loaded_at, "refreshing": hub._refreshing,
                 "storage": storage.status(), "snapshot": {"responses": snapshot.count()},
                 "live": live.status(), "odds_api": odds_api.status(), "api_football": api_football.status(),
-                "weather": weather.status()}
+                "weather": weather.status() if callable(weather.status) else weather.status}
 
     @app.get("/health", response_model=Health)
     @app.get("/api/health", response_model=Health)
@@ -271,7 +271,10 @@ def create_app(
 
     @app.get("/api/sports", response_model=list[SportInfo])
     def sports() -> list[dict]:
-        return [sport.describe() for sport in hub.snapshot().values()]
+        rows = [sport.describe() for sport in hub.snapshot().values()]
+        if not rows and not hub.loaded:
+            _ready(hub)
+        return rows
 
     @app.get("/api/sports/{sport_id}", response_model=SportInfo)
     def sport_detail(sport_id: str) -> dict:
@@ -313,6 +316,7 @@ def create_app(
     @app.get("/api/godmode")
     def godmode_route(threshold: float = Query(0.70, ge=0.5, le=0.95), days: int = Query(7, ge=1, le=14)) -> dict:
         out = god_mode(hub, threshold, days)
+        out["building"] = bool(out.get("building")) or not hub.loaded
         out["ai"] = {"total_matches": RDK.summary()["total_matches"], "live_sports": sorted(RDK.states)}
         return out
 
@@ -341,6 +345,41 @@ def create_app(
     def factors_route(fixture_id: str) -> dict:
         _ready(hub)
         return football_factors(hub, fixture_id)
+
+    def _report() -> dict:
+        return (RDK.summary().get("sports", {}).get("football", {}) or {}).get("report", {}) or {}
+
+    @app.get("/api/scanners")
+    def scanners_route(threshold: float = Query(0.70, ge=0.5, le=0.95)) -> dict:
+        from app import extras
+
+        return extras.scanners(candidates(hub, wait=False), threshold, _report())
+
+    @app.get("/api/markets/prediction")
+    def prediction_markets_route() -> dict:
+        from app import extras
+
+        return extras.compare_prediction_markets(candidates(hub, wait=False))
+
+    @app.get("/api/markets/sharp")
+    def sharp_route() -> dict:
+        from app import extras
+        from app.integrations import odds_api
+
+        return {"arbitrage": odds_api.arbitrage(), "middles": odds_api.middles(), "lines": extras.line_moves(),
+                "odds_api": odds_api.status(),
+                "sharp_vs_soft": [c for c in candidates(hub, wait=False) if c.get("sharp_prob") is not None][:60]}
+
+    @app.get("/api/sportsdata/{name}")
+    def sportsdata_route(name: str) -> dict:
+        from app import extras
+
+        fns = {"nba": extras.nba_four_factors, "nhl": extras.nhl_possession, "f1": extras.f1,
+               "mlb": lambda: extras.mlb_starters(hub)}
+        if name not in fns:
+            raise HTTPException(status_code=404, detail="Unknown data set")
+        out = fns[name]()
+        return out if isinstance(out, dict) else {"rows": out}
 
     @app.get("/api/simulate")
     def simulate_route(sport: str, fixture_id: str | None = None, home: str | None = None, away: str | None = None,

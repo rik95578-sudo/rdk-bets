@@ -394,6 +394,17 @@ def god_mode(hub, threshold: float = 0.70, days: int = 7) -> dict:
     # One pick per fixture and market family keeps the list readable: keep the
     # strongest selection, e.g. "Over 1.5" rather than also "1X" for the same game.
     log_picks(picks)
+    try:
+        from app.extras import pick_interval
+
+        report = (RDK.summary().get("sports", {}).get("football", {}) or {}).get("report", {}) or {}
+        for p in picks[:200]:
+            if p.get("sport") == "football" and "interval" not in p:
+                iv = pick_interval(p, report)
+                if iv:
+                    p["interval"] = iv
+    except Exception as exc:  # noqa: BLE001
+        log.info("intervals failed: %s", exc)
     return {"threshold": threshold, "count": len(picks), "picks": picks[:200], "generated": _now().isoformat(),
             "building": building(), "built_at": _cache.get("restored_at") or _cache["at"] or None,
             "stale": bool(_cache.get("restored_at"))}
@@ -405,7 +416,7 @@ def value_bets(hub, min_edge: float = 0.03, days: int = 7) -> dict:
     rows = [c for c in candidates(hub, days, wait=False)
             if c["edge"] is not None and min_edge <= c["edge"] <= MAX_EDGE and c["probability"] >= 0.2]
     rows.sort(key=lambda c: -c["edge"])
-    return {"min_edge": min_edge, "count": len(rows), "bets": rows[:150], "building": building(),
+    return {"min_edge": min_edge, "count": len(rows), "bets": rows[:150], "building": building() or not getattr(hub, "loaded", True),
             "note": "Edge = model probability x best available price - 1. Football prices are football-data.co.uk averages and best prices; US sports use ESPN moneylines."}
 
 
