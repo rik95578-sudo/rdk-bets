@@ -1,0 +1,125 @@
+{
+  "generated": "2026-12-08T14:58:47.586297Z",
+  "football": {
+    "protocol": "Fit on matches before 2025-08-01. Score 2025-08-01 to 2026-06-15. Market prices are the file's pre-closing average (Avg*) or Bet365, de-vigged. Blend weight 0.5 was chosen in advance.",
+    "model": {
+      "n": 2576,
+      "log_loss": 1.0066,
+      "brier": 0.6018,
+      "accuracy": 0.5004
+    },
+    "market": {
+      "n": 2576,
+      "log_loss": 0.9787,
+      "brier": 0.5829,
+      "accuracy": 0.5299
+    },
+    "blend": {
+      "n": 2576,
+      "log_loss": 0.9867,
+      "brier": 0.588,
+      "accuracy": 0.5198
+    },
+    "exact_score_top1": 0.1238,
+    "exact_score_top5": 0.4887,
+    "exact_score_n": 2576,
+    "leagues": {
+      "N1": {
+        "name": "Eredivisie",
+        "n": 272,
+        "log_loss": 0.9732,
+        "accuracy": 0.5257,
+        "exact_top1": 0.1287,
+        "exact_top5": 0.4706
+      },
+      "P1": {
+        "name": "Primeira Liga",
+        "n": 272,
+        "log_loss": 0.9424,
+        "accuracy": 0.5404,
+        "exact_top1": 0.136,
+        "exact_top5": 0.5147
+      },
+      "SP1": {
+        "name": "La Liga",
+        "n": 342,
+        "log_loss": 0.9927,
+        "accuracy": 0.5175,
+        "exact_top1": 0.1433,
+        "exact_top5": 0.5234
+      },
+      "D1": {
+        "name": "Bundesliga",
+        "n": 272,
+        "log_loss": 0.9732,
+        "accuracy": 0.5478,
+        "exact_top1": 0.0993,
+        "exact_top5": 0.375
+      },
+      "E0": {
+        "name": "Premier League",
+        "n": 342,
+        "log_loss": 1.0319,
+        "accuracy": 0.4649,
+        "exact_top1": 0.1199,
+        "exact_top5": 0.4795
+      },
+      "E1": {
+        "name": "Championship",
+        "n": 462,
+        "log_loss": 1.0743,
+        "accuracy": 0.4329,
+        "exact_top1": 0.1234,
+        "exact_top5": 0.5108
+      },
+      "F1": {
+        "name": "Ligue 1",
+        "n": 272,
+        "log_loss": 1.003,
+        "accuracy": 0.5074,
+        "exact_top1": 0.0993,
+        "exact_top5": 0.4559
+      },
+      "I1": {
+        "name": "Serie A",
+        "n": 342,
+        "log_loss": 1.0111,
+        "accuracy": 0.5146,
+        "exact_top1": 0.1345,
+        "exact_top5": 0.5439
+      }
+    }
+  },
+  "basketball": {
+    "protocol": "Walk-forward Elo, K=20, home edge 60, margin-of-victory multiplier. Holdout is the 2025-26 season (from 2025-10-01 through 2026-06-30).",
+    "result": {
+      "n": 1803,
+      "log_loss": 0.6333,
+      "brier": 0.4372,
+      "accuracy": 0.6561
+    }
+  },
+  "american_football": {
+    "protocol": "Walk-forward Elo from 2012, K=20, home edge 48. Holdout is the 2026 NFL season.",
+    "result": {
+      "n": 193,
+      "log_loss": 0.6234,
+      "brier": 0.4381,
+      "accuracy": 0.6477
+    },
+    "holdout_games_available": 193
+  },
+  "tennis": {
+    "protocol": "Walk-forward overall Elo, K=26, no surface split in this score (the live model also blends surface). Holdout is 2026. Players are ordered alphabetically so the winner is not leaked into the row position.",
+    "result": {
+      "n": 4111,
+      "log_loss": 0.6236,
+      "brier": 0.4347,
+      "accuracy": 0.648
+    }
+  },
+  "boxing": {
+    "result": null,
+    "protocol": "Not backtested. Public records are current snapshots, not bout-by-bout histories, so a win-probability backtest would be invented."
+  }
+}

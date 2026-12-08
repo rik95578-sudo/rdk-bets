@@ -1,0 +1,17 @@
+{
+  "competition": "UEFA Champions League",
+  "season": "2024/25",
+  "from": "2024-09-01",
+  "to": "2025-06-01",
+  "matches_found": 183,
+  "matches_scored": 183,
+  "skipped_without_elo": 0,
+  "model": "ClubElo gap to expected goals (1.45/1.15 at equality, 100-point home edge), Dixon-Coles rho -0.1",
+  "log_loss": 0.9496,
+  "brier": 0.5616,
+  "accuracy": 0.5792,
+  "climatology_log_loss": 0.9816,
+  "climatology_accuracy": 0.5137,
+  "home_win_rate": 0.5137,
+  "note": "Parameters were set before this run and were not changed after seeing the scores. Climatology uses this sample's own outcome rates, so its log loss is the in-sample constant baseline, not a forecast."
+}
