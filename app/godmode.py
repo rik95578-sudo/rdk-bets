@@ -391,21 +391,27 @@ def god_mode(hub, threshold: float = 0.70, days: int = 7) -> dict:
     threshold = min(max(threshold, 0.60), 0.90)
     cands = candidates(hub, days, wait=False)
     picks = [c for c in cands if c["probability"] >= threshold and c["key"] != "draw"]
-    # One pick per fixture and market family keeps the list readable: keep the
-    # strongest selection, e.g. "Over 1.5" rather than also "1X" for the same game.
+    # Log every qualifying pick for the tracker, but show one per fixture and market
+    # (the strongest), so e.g. four Asian-handicap lines on one game don't crowd the list.
     log_picks(picks)
+    best: dict = {}
+    for c in picks:
+        k = (c.get("fixture_id"), c.get("market"))
+        if k not in best or c["probability"] > best[k]["probability"]:
+            best[k] = c
+    picks = sorted(best.values(), key=lambda c: -c["probability"])
     try:
         from app.extras import pick_interval
 
         report = (RDK.summary().get("sports", {}).get("football", {}) or {}).get("report", {}) or {}
-        for p in picks[:200]:
+        for p in picks[:400]:
             if p.get("sport") == "football" and "interval" not in p:
                 iv = pick_interval(p, report)
                 if iv:
                     p["interval"] = iv
     except Exception as exc:  # noqa: BLE001
         log.info("intervals failed: %s", exc)
-    return {"threshold": threshold, "count": len(picks), "picks": picks[:200], "generated": _now().isoformat(),
+    return {"threshold": threshold, "count": len(picks), "picks": picks[:400], "generated": _now().isoformat(),
             "building": building(), "built_at": _cache.get("restored_at") or _cache["at"] or None,
             "stale": bool(_cache.get("restored_at"))}
 
