@@ -824,6 +824,7 @@ def football_factors(hub, fixture_id: str) -> dict:
     return {"available": True, "fixture_id": fixture_id, "home": fixture.home, "away": fixture.away,
             "kickoff": fixture.start_time, "referee": meta.get("referee") or None,
             "venue": {"club": st.get("club"), "lat": st.get("lat"), "lon": st.get("lon"), "elevation_m": st.get("elev")} if st else None,
-            "weather": wx, "groups": list(groups.values()),
+            "weather": (dict(zip(("rain_mm", "wind_kmh", "temp_max", "temp_min"), wx)) if isinstance(wx, (list, tuple)) else wx),
+            "groups": list(groups.values()),
             "note": "Groups marked 'used' passed the out-of-sample test (lower log loss on rolling validation seasons); "
                     "the rest are shown for context only."}
