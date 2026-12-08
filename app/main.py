@@ -61,11 +61,19 @@ def create_app(
     async def lifespan(app: FastAPI):
         app.state.hub = hub
         if load_data:
-            log.info("loading sports data before serving")
+            # Bind the port first. Platforms such as Render only route traffic once
+            # the port is open, and a cold start can spend minutes downloading data.
+            log.info("loading sports data in the background")
             import asyncio
 
-            await asyncio.to_thread(hub.load)
-            app.state.refresh = asyncio.create_task(hub.refresh_loop())
+            async def _warm() -> None:
+                try:
+                    await asyncio.to_thread(hub.load)
+                except Exception:
+                    log.exception("initial data load failed; retrying on the next refresh")
+                await hub.refresh_loop()
+
+            app.state.refresh = asyncio.create_task(_warm())
         else:
             hub.loaded = True
         yield
@@ -225,6 +233,8 @@ def create_app(
 
 def _sport(hub: Hub, sport_id: str):
     sport = hub.get(sport_id)
+    if sport is None and not hub.loaded:
+        raise HTTPException(status_code=503, detail="Warming up: loading free sports data. Try again in a minute.", headers={"Retry-After": "30"})
     if sport is None:
         known = ", ".join(hub.snapshot()) or "none loaded"
         raise HTTPException(status_code=404, detail=f"Unknown sport '{sport_id}'. Loaded: {known}.")
