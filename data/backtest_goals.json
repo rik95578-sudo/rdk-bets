@@ -1,0 +1,267 @@
+{
+  "generated": "2026-12-09",
+  "protocol": "Per league: train on matches before 2025-08-01, test 2025-08-01 to 2026-06-15, football-data.co.uk season zips 2122-2627. A: one static pre-season fit. B: expanding refit every 30 days on games finished before the block starts. C: B plus a per-league total-goals correction (clamped 0.95-1.05) learned only from test games already scored. xG blend and player/lineup levers are NOT measured here \u2014 the CSVs carry no xG, scorers or lineups.",
+  "target_exact_top1_pct": 20.0,
+  "variants": {
+    "A": {
+      "n": 2576,
+      "result_pct": 50.04,
+      "exact_top1_pct": 12.38,
+      "exact_top3_pct": 32.03,
+      "exact_top5_pct": 48.87,
+      "log_loss": 1.0066
+    },
+    "B": {
+      "n": 2828,
+      "result_pct": 50.6,
+      "exact_top1_pct": 12.55,
+      "exact_top3_pct": 32.21,
+      "exact_top5_pct": 49.22,
+      "log_loss": 1.0047
+    },
+    "C": {
+      "n": 2828,
+      "result_pct": 50.53,
+      "exact_top1_pct": 12.45,
+      "exact_top3_pct": 32.32,
+      "exact_top5_pct": 49.47,
+      "log_loss": 1.0055
+    }
+  },
+  "leagues": {
+    "E0": {
+      "name": "Premier League",
+      "A": {
+        "n": 342,
+        "result_pct": 46.49,
+        "exact_top1_pct": 11.99,
+        "exact_top3_pct": 31.29,
+        "exact_top5_pct": 47.95,
+        "log_loss": 1.0319
+      },
+      "B": {
+        "n": 371,
+        "result_pct": 47.44,
+        "exact_top1_pct": 11.05,
+        "exact_top3_pct": 30.19,
+        "exact_top5_pct": 47.71,
+        "log_loss": 1.0347
+      },
+      "C": {
+        "n": 371,
+        "result_pct": 47.44,
+        "exact_top1_pct": 10.51,
+        "exact_top3_pct": 29.38,
+        "exact_top5_pct": 46.9,
+        "log_loss": 1.0362
+      },
+      "final_correction_C": 0.95
+    },
+    "E1": {
+      "name": "Championship",
+      "A": {
+        "n": 462,
+        "result_pct": 43.29,
+        "exact_top1_pct": 12.34,
+        "exact_top3_pct": 30.3,
+        "exact_top5_pct": 51.08,
+        "log_loss": 1.0743
+      },
+      "B": {
+        "n": 528,
+        "result_pct": 44.32,
+        "exact_top1_pct": 13.07,
+        "exact_top3_pct": 34.47,
+        "exact_top5_pct": 51.14,
+        "log_loss": 1.0574
+      },
+      "C": {
+        "n": 528,
+        "result_pct": 44.32,
+        "exact_top1_pct": 13.83,
+        "exact_top3_pct": 35.23,
+        "exact_top5_pct": 52.65,
+        "log_loss": 1.0573
+      },
+      "final_correction_C": 0.95
+    },
+    "D1": {
+      "name": "Bundesliga",
+      "A": {
+        "n": 272,
+        "result_pct": 54.78,
+        "exact_top1_pct": 9.93,
+        "exact_top3_pct": 23.53,
+        "exact_top5_pct": 37.5,
+        "log_loss": 0.9732
+      },
+      "B": {
+        "n": 298,
+        "result_pct": 56.38,
+        "exact_top1_pct": 9.73,
+        "exact_top3_pct": 27.18,
+        "exact_top5_pct": 39.6,
+        "log_loss": 0.9772
+      },
+      "C": {
+        "n": 298,
+        "result_pct": 56.04,
+        "exact_top1_pct": 10.4,
+        "exact_top3_pct": 27.52,
+        "exact_top5_pct": 42.28,
+        "log_loss": 0.9773
+      },
+      "final_correction_C": 0.95
+    },
+    "SP1": {
+      "name": "La Liga",
+      "A": {
+        "n": 342,
+        "result_pct": 51.75,
+        "exact_top1_pct": 14.33,
+        "exact_top3_pct": 36.55,
+        "exact_top5_pct": 52.34,
+        "log_loss": 0.9927
+      },
+      "B": {
+        "n": 370,
+        "result_pct": 51.62,
+        "exact_top1_pct": 15.41,
+        "exact_top3_pct": 35.68,
+        "exact_top5_pct": 56.22,
+        "log_loss": 0.9931
+      },
+      "C": {
+        "n": 370,
+        "result_pct": 51.89,
+        "exact_top1_pct": 16.49,
+        "exact_top3_pct": 37.03,
+        "exact_top5_pct": 55.68,
+        "log_loss": 0.9931
+      },
+      "final_correction_C": 0.95
+    },
+    "I1": {
+      "name": "Serie A",
+      "A": {
+        "n": 342,
+        "result_pct": 51.46,
+        "exact_top1_pct": 13.45,
+        "exact_top3_pct": 35.09,
+        "exact_top5_pct": 54.39,
+        "log_loss": 1.0111
+      },
+      "B": {
+        "n": 372,
+        "result_pct": 51.34,
+        "exact_top1_pct": 12.37,
+        "exact_top3_pct": 34.41,
+        "exact_top5_pct": 52.69,
+        "log_loss": 0.9998
+      },
+      "C": {
+        "n": 372,
+        "result_pct": 51.34,
+        "exact_top1_pct": 12.63,
+        "exact_top3_pct": 33.6,
+        "exact_top5_pct": 52.15,
+        "log_loss": 0.9994
+      },
+      "final_correction_C": 0.95
+    },
+    "F1": {
+      "name": "Ligue 1",
+      "A": {
+        "n": 272,
+        "result_pct": 50.74,
+        "exact_top1_pct": 9.93,
+        "exact_top3_pct": 30.15,
+        "exact_top5_pct": 45.59,
+        "log_loss": 1.003
+      },
+      "B": {
+        "n": 296,
+        "result_pct": 49.66,
+        "exact_top1_pct": 10.47,
+        "exact_top3_pct": 28.04,
+        "exact_top5_pct": 45.27,
+        "log_loss": 1.0099
+      },
+      "C": {
+        "n": 296,
+        "result_pct": 49.66,
+        "exact_top1_pct": 9.46,
+        "exact_top3_pct": 27.7,
+        "exact_top5_pct": 43.58,
+        "log_loss": 1.0121
+      },
+      "final_correction_C": 0.98
+    },
+    "N1": {
+      "name": "Eredivisie",
+      "A": {
+        "n": 272,
+        "result_pct": 52.57,
+        "exact_top1_pct": 12.87,
+        "exact_top3_pct": 34.56,
+        "exact_top5_pct": 47.06,
+        "log_loss": 0.9732
+      },
+      "B": {
+        "n": 296,
+        "result_pct": 52.7,
+        "exact_top1_pct": 13.51,
+        "exact_top3_pct": 32.43,
+        "exact_top5_pct": 45.95,
+        "log_loss": 0.9885
+      },
+      "C": {
+        "n": 296,
+        "result_pct": 52.7,
+        "exact_top1_pct": 12.16,
+        "exact_top3_pct": 32.09,
+        "exact_top5_pct": 47.64,
+        "log_loss": 0.9895
+      },
+      "final_correction_C": 0.95
+    },
+    "P1": {
+      "name": "Primeira Liga",
+      "A": {
+        "n": 272,
+        "result_pct": 54.04,
+        "exact_top1_pct": 13.6,
+        "exact_top3_pct": 34.19,
+        "exact_top5_pct": 51.47,
+        "log_loss": 0.9424
+      },
+      "B": {
+        "n": 297,
+        "result_pct": 56.57,
+        "exact_top1_pct": 14.14,
+        "exact_top3_pct": 32.66,
+        "exact_top5_pct": 51.52,
+        "log_loss": 0.9331
+      },
+      "C": {
+        "n": 297,
+        "result_pct": 55.89,
+        "exact_top1_pct": 12.46,
+        "exact_top3_pct": 33.0,
+        "exact_top5_pct": 50.84,
+        "log_loss": 0.9358
+      },
+      "final_correction_C": 0.95
+    }
+  },
+  "final_corrections_C": {
+    "E0": 0.95,
+    "E1": 0.95,
+    "D1": 0.95,
+    "SP1": 0.95,
+    "I1": 0.95,
+    "F1": 0.98,
+    "N1": 0.95,
+    "P1": 0.95
+  }
+}

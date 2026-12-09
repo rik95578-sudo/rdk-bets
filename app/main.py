@@ -16,6 +16,8 @@ from app.config import settings
 from app.errors import PredictError
 from app import live, push, snapshot, storage
 from app import accuracy, safe_acca, superbrain, zeus
+from app import (boxing_brain, check100, ensemble, gamedna, history_cache,
+                 live_reprice, oracle, superteacher, whatif)
 from app.integrations import football_data_org, pitchapi, sportmonks
 from app.godmode import load_cached as load_cached_candidates
 from app.chat import answer as chat_answer
@@ -318,7 +320,12 @@ def create_app(
                 "live": live.status(), "odds_api": odds_api.status(), "api_football": api_football.status(),
                 "pitchapi": pitchapi.status(), "football_data_org": football_data_org.status(),
                 "sportmonks": sportmonks.status(), "football": football_status,
-                "weather": weather.status() if callable(weather.status) else weather.status}
+                "weather": weather.status() if callable(weather.status) else weather.status,
+                "helix": {"mode": "HELIX", "superteacher_runs": superteacher.status().get("runs"),
+                          "ensemble_models": len(ensemble.MODEL_NAMES),
+                          "history_cache": history_cache.status(),
+                          "boxing_brain_graded": boxing_brain.summary().get("graded")},
+                "ensemble_paused": [p["model"] for p in superteacher.status().get("paused") or []]}
 
     @app.get("/health", response_model=Health)
     @app.get("/api/health", response_model=Health)
@@ -448,6 +455,10 @@ def create_app(
     @app.post("/api/accuracy/grade")
     def grade_route() -> dict:
         graded = accuracy.grade_finished(hub)
+        try:
+            superteacher.teach_from_accuracy()
+        except Exception:  # noqa: BLE001
+            pass
         return {"graded": graded, **accuracy.accuracy_summary()}
 
     @app.get("/api/acca/safe")
@@ -461,6 +472,145 @@ def create_app(
     @app.get("/api/superbrain")
     def superbrain_route() -> dict:
         return superbrain.diagnostics()
+
+    # ---------------------------------------------------------- HELIX mode
+    @app.get("/api/superteacher")
+    def superteacher_route() -> dict:
+        return superteacher.status()
+
+    @app.post("/api/superteacher/grade")
+    async def superteacher_grade_route(request: Request) -> dict:
+        body = await request.json()
+        return superteacher.teach_from_model_results(body.get("model_results") or {})
+
+    @app.post("/api/superteacher/teach")
+    def superteacher_teach_route() -> dict:
+        return superteacher.teach_from_accuracy()
+
+    @app.get("/api/ensemble")
+    def ensemble_route(fixture_id: str, sport: str = "football") -> dict:
+        _ready(hub)
+        pred = _predict(hub, sport, fixture_id=fixture_id)
+        outcomes = {o["key"]: float(o["probability"]) for o in pred.get("outcomes", [])}
+        base = (outcomes.get("home", 1 / 3), outcomes.get("draw", 1 / 3), outcomes.get("away", 1 / 3))
+        weights = superteacher.status().get("weights") or ensemble.PRIOR_WEIGHTS
+        signals = {"dixon_coles": base, "rdk_ai": base, "elo": base}
+        # Sharp money, where the feed carries it, is a real separate signal.
+        sharp = None
+        for cand in candidates(hub, wait=False) or []:
+            if cand.get("fixture_id") == fixture_id and cand.get("sharp_prob") is not None:
+                sharp = float(cand["sharp_prob"])
+                break
+        if sharp is not None:
+            signals["sharp_money"] = (sharp, base[1], max(0.0, 1.0 - sharp - base[1]))
+        return {"fixture_id": fixture_id, "home": pred.get("home"), "away": pred.get("away"),
+                **ensemble.ensemble_vote(signals, weights),
+                "note": "Only models with real numbers vote. Dixon-Coles, RDK AI "
+                        "and Elo share the base prediction here until their "
+                        "per-model graded records diverge — labelled, not hidden."}
+
+    @app.get("/api/match/{sport_id}/{fixture_id}/analysis")
+    def match_analysis_route(sport_id: str, fixture_id: str) -> dict:
+        _ready(hub)
+        pred = _predict(hub, sport_id, fixture_id=fixture_id)
+        outcomes = {o["key"]: float(o["probability"]) for o in pred.get("outcomes", [])}
+        top_prob = max(outcomes.values()) if outcomes else None
+        expected = pred.get("expected") or {}
+        ctx: dict = {"lambda_home": expected.get("home"), "lambda_away": expected.get("away"),
+                     "top_score_prob": (pred.get("most_likely_scores") or [{}])[0].get("probability"),
+                     "matrix_priced": True}
+        if sport_id == "football":
+            sport_obj = hub.get("football")
+            try:
+                comp = pred.get("competition_id")
+                ctx["home_form"] = {"results": _form_letters(sport_obj, comp, pred.get("home"))}
+                ctx["away_form"] = {"results": _form_letters(sport_obj, comp, pred.get("away"))}
+                ctx["h2h_n"] = len([m for m in getattr(sport_obj, "matches", [])
+                                    if m["competition"] == comp and {m["home"], m["away"]} == {pred.get("home"), pred.get("away")}])
+            except Exception:  # noqa: BLE001
+                pass
+        return check100.analyse100(pred.get("home") or "", pred.get("away") or "",
+                                   pred.get("competition_name") or sport_id, ctx, top_prob=top_prob)
+
+    @app.get("/api/live/reprice")
+    def live_reprice_route() -> dict:
+        _ready(hub)
+        events = live.view().get("events") or []
+        out = []
+        for ev in events:
+            if ev.get("state") != "in" or ev.get("sport") in ("boxing", "mma"):
+                continue
+            try:
+                pred = _predict(hub, ev.get("sport"), home=ev.get("home"), away=ev.get("away"))
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                sh, sa = int(ev.get("score_home") or 0), int(ev.get("score_away") or 0)
+            except (TypeError, ValueError):
+                continue
+            before = {o["key"]: o["probability"] for o in pred.get("outcomes", [])}
+            after = live_reprice.reprice(pred, sh, sa, ev.get("clock"), ev.get("sport"))
+            live_reprice.log_reprice({"type": "live", "home": ev.get("home"), "away": ev.get("away"),
+                                      "score": after["score"], "clock": ev.get("clock")}, before, after)
+            out.append({"home": ev.get("home"), "away": ev.get("away"), "score": after["score"],
+                        "clock": ev.get("clock"), "before": before, "after": after})
+        return {"re-priced": out, "recent": live_reprice.recent(),
+                "note": "Re-pricing is a labelled estimate from the live score and time left. Red cards and injuries are not in this feed."}
+
+    @app.get("/api/boxing/brain")
+    def boxing_brain_route() -> dict:
+        return boxing_brain.summary()
+
+    @app.post("/api/boxing/brain/grade")
+    async def boxing_brain_grade_route(request: Request) -> dict:
+        body = await request.json()
+        return boxing_brain.grade_fight(body.get("fighter_a"), body.get("fighter_b"),
+                                        body.get("predicted_winner"), body.get("actual_winner"),
+                                        body.get("predicted_method"), body.get("actual_method"))
+
+    @app.get("/api/whatif")
+    def whatif_route(fixture_id: str, change: str = "", team: str = "home") -> dict:
+        _ready(hub)
+        pred = _predict(hub, "football", fixture_id=fixture_id)
+        expected = pred.get("expected") or {}
+        changes = [{"change": c.strip(), "team": team} for c in change.split(",") if c.strip()]
+        return whatif.what_if(float(expected.get("home") or 1.4), float(expected.get("away") or 1.1),
+                              -0.1, changes)
+
+    @app.post("/api/whatif")
+    async def whatif_post_route(request: Request) -> dict:
+        body = await request.json()
+        return whatif.what_if(float(body.get("lambda_home") or 1.4), float(body.get("lambda_away") or 1.1),
+                              float(body.get("rho") or -0.1), body.get("changes") or [])
+
+    @app.get("/api/gamedna/{fixture_id}")
+    def gamedna_route(fixture_id: str) -> dict:
+        return gamedna.timeline(fixture_id)
+
+    @app.post("/api/gamedna/{fixture_id}/snapshot")
+    async def gamedna_snapshot_route(fixture_id: str, request: Request) -> dict:
+        body = await request.json()
+        return gamedna.record_snapshot(fixture_id, body.get("home") or "", body.get("away") or "",
+                                       body.get("kind") or "lock", body.get("probs") or {},
+                                       body.get("reason") or "", body.get("signals"))
+
+    @app.get("/api/oracle")
+    def oracle_route(fixture_id: str, sport: str = "football") -> dict:
+        _ready(hub)
+        pred = _predict(hub, sport, fixture_id=fixture_id)
+        outcomes = {o["key"]: float(o["probability"]) for o in pred.get("outcomes", [])}
+        top_prob = max(outcomes.values()) if outcomes else 0.5
+        summary = accuracy.accuracy_summary()
+        league_row = next((r for r in summary.get("by_league") or []
+                           if r["league"] == (pred.get("competition_name") or pred.get("competition_id"))), None)
+        weights = superteacher.status().get("weights") or {}
+        known = sum(1 for v in (pred.get("expected") or {}).values() if v is not None)
+        return {"fixture_id": fixture_id, "home": pred.get("home"), "away": pred.get("away"),
+                **oracle.oracle_score(top_prob,
+                                      league_result_pct=(league_row or {}).get("result_pct"),
+                                      graded_n=(league_row or {}).get("n", 0),
+                                      ensemble_spread=0.2, signals_known=known + 3,
+                                      signals_total=20, edge=None)}
 
     @app.get("/api/godmode")
     def godmode_route(threshold: float = Query(0.70, ge=0.5, le=0.95), days: int = Query(7, ge=1, le=14)) -> dict:
@@ -576,7 +726,556 @@ def create_app(
         threading.Thread(target=hub.refresh, daemon=True).start()
         return {"status": "started"}
 
+    # ------------------------------------------------ §11/§12 wiring
+    # Goal accuracy, God Mode 2, AI + AI Analysis, Engines, Analysis,
+    # Personal and AppNav. All modules are pure backend data functions;
+    # no colours, themes or UI styling are touched anywhere here.
+    from app import ai_assistant, analysis, appnav, engines, goal_accuracy, godmode2, personal
+
+    async def _body(request: Request) -> dict:
+        try:
+            body = await request.json()
+            return body if isinstance(body, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _all_fixtures() -> list[dict]:
+        rows: list[dict] = []
+        for sport in hub.snapshot().values():
+            try:
+                rows.extend(sport.fixtures_public(None, 16))
+            except Exception:  # noqa: BLE001
+                continue
+        return rows
+
+    def _find_fixture(fixture_id: str) -> dict | None:
+        for row in _all_fixtures():
+            if str(row.get("id") or row.get("fixture_id")) == str(fixture_id):
+                return row
+        return None
+
+    def _game_from_prediction(sport_id: str, fixture_id: str) -> dict:
+        pred = _predict(hub, sport_id, fixture_id=fixture_id)
+        outcomes = {o["key"]: float(o["probability"]) for o in pred.get("outcomes", [])}
+        top = (pred.get("most_likely_scores") or [{}])[0]
+        pick = max(outcomes, key=outcomes.get) if outcomes else None
+        return {"home": pred.get("home"), "away": pred.get("away"),
+                "league": pred.get("competition_name") or pred.get("competition_id"),
+                "pick": pick, "confidence": round(100 * outcomes.get(pick, 0.5), 1) if pick else None,
+                "predicted_score": f"{top.get('home')}-{top.get('away')}" if top.get("home") is not None else None,
+                "expected": pred.get("expected") or {}, "outcomes": outcomes,
+                "lambda_home": (pred.get("expected") or {}).get("home"),
+                "lambda_away": (pred.get("expected") or {}).get("away")}
+
+    # --- goal accuracy (§11)
+    @app.get("/api/goal-accuracy/backtest")
+    def goal_accuracy_backtest_route() -> dict:
+        path = Path(__file__).resolve().parent.parent / "data" / "backtest_goals.json"
+        if not path.exists():
+            return {"available": False,
+                    "note": "Goal-accuracy back-test has not been run in this build."}
+        import json as _json
+
+        return _json.loads(path.read_text())
+
+    @app.post("/api/goal-accuracy/reprice")
+    async def goal_accuracy_reprice_route(request: Request) -> dict:
+        body = await _body(request)
+        lam_h = float(body.get("lambda_home") or 1.4)
+        lam_a = float(body.get("lambda_away") or 1.1)
+        rho = float(body.get("rho") or -0.1)
+        adjusted = goal_accuracy.apply_player_adjustments(lam_h, lam_a, body.get("absences") or [])
+        lam_h, lam_a = adjusted["lambda_home"], adjusted["lambda_away"]
+        out = goal_accuracy.reprice_on_lineup(
+            lam_h, lam_a, rho, body.get("home_xi"), body.get("away_xi"),
+            body.get("stars"), home_team=body.get("home"), away_team=body.get("away"))
+        lam_h, lam_a = out.get("lambda_home", lam_h), out.get("lambda_away", lam_a)
+        weather = goal_accuracy.weather_adjust(lam_h, lam_a, body.get("rain_mm"), body.get("wind_kmh"))
+        lam_h, lam_a = weather["lambda_home"], weather["lambda_away"]
+        if body.get("league"):
+            lam_h, lam_a = goal_accuracy.corrected_lambdas(lam_h, lam_a, body["league"])
+        return {"lambda_home": round(lam_h, 2), "lambda_away": round(lam_a, 2),
+                "player_adjustments": adjusted["applied"], "weather": weather,
+                "lineup": out, "note": "xG blend applies only when real xG is known for both teams."}
+
+    # --- God Mode 2 (§12 A)
+    @app.get("/api/godmode2")
+    def godmode2_route(markets: str | None = None, min_prob: float = Query(0.70, ge=0.5, le=0.95),
+                       leagues: str | None = None, max_legs: int | None = None,
+                       sport: str | None = None) -> dict:
+        rules: dict = {"min_prob": min_prob}
+        if markets:
+            rules["markets"] = [m.strip() for m in markets.split(",") if m.strip()]
+        if leagues:
+            rules["leagues"] = [m.strip() for m in leagues.split(",") if m.strip()]
+        if max_legs is not None:
+            rules["max_legs"] = max_legs
+        if sport:
+            rules["sport"] = sport
+        return godmode2.build_godmode(candidates(hub, wait=False), rules)
+
+    @app.get("/api/godmode2/x")
+    def godmode2_x_route() -> dict:
+        return godmode2.godmode_x(candidates(hub, wait=False))
+
+    @app.get("/api/godmode2/levels")
+    def godmode2_levels_route() -> dict:
+        picks = godmode2.score_candidates(candidates(hub, wait=False))
+        return {"picks": picks, "level_10_rule": godmode2.LEVEL_10_RULE,
+                "criteria": godmode2.LEVEL_CRITERIA}
+
+    @app.get("/api/godmode2/history")
+    def godmode2_history_route() -> dict:
+        return godmode2.godmode_history()
+
+    @app.get("/api/godmode2/streaks")
+    def godmode2_streaks_route() -> dict:
+        return godmode2.godmode_streaks(godmode2._history())
+
+    @app.get("/api/godmode2/sport/{sport}")
+    def godmode2_sport_route(sport: str) -> dict:
+        return godmode2.godmode_for_sport(sport, candidates(hub, wait=False))
+
+    @app.post("/api/godmode2/live-rescan")
+    async def godmode2_live_rescan_route(request: Request) -> dict:
+        body = await _body(request)
+        return godmode2.live_rescan(body.get("events") or [], candidates(hub, wait=False))
+
+    @app.post("/api/godmode2/sharp")
+    async def godmode2_sharp_route(request: Request) -> dict:
+        body = await _body(request)
+        return godmode2.sharp_move(body.get("book_odds"), body.get("pinnacle_prob"),
+                                   body.get("soft_prob"), body.get("moved_at"),
+                                   body.get("previous_pinnacle_prob"), body.get("previous_at"))
+
+    @app.post("/api/godmode2/grade")
+    async def godmode2_grade_route(request: Request) -> dict:
+        body = await _body(request)
+        return godmode2.grade_godmode_pick(body.get("pick") or {}, body.get("actual_score"))
+
+    @app.post("/api/godmode2/time-machine")
+    async def godmode2_time_machine_route(request: Request) -> dict:
+        body = await _body(request)
+        return godmode2.time_machine(body.get("date"), body.get("matches") or [])
+
+    @app.post("/api/godmode2/best-odds")
+    async def godmode2_best_odds_route(request: Request) -> dict:
+        body = await _body(request)
+        return godmode2.best_odds(body.get("prices") or {})
+
+    @app.post("/api/godmode2/alerts")
+    async def godmode2_alerts_route(request: Request) -> dict:
+        body = await _body(request)
+        return godmode2.silent_alerts(body.get("picks") or [])
+
+    # --- AI + AI Analysis (§12 B/C)
+    @app.post("/api/ai/voice-answer")
+    async def ai_voice_answer_route(request: Request) -> dict:
+        return ai_assistant.voice_answer(str((await _body(request)).get("text") or ""))
+
+    @app.post("/api/ai/voice-input")
+    async def ai_voice_input_route(request: Request) -> dict:
+        return ai_assistant.voice_input(str((await _body(request)).get("transcript") or ""))
+
+    @app.post("/api/ai/debate")
+    async def ai_debate_route(request: Request) -> dict:
+        return ai_assistant.debate_pick((await _body(request)).get("pick") or {})
+
+    @app.post("/api/ai/research")
+    async def ai_research_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.research_game(body.get("game") or {}, body.get("news_items"))
+
+    @app.post("/api/ai/coach")
+    async def ai_coach_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.coach_advice(body.get("user_picks"), body.get("user_style"))
+
+    @app.post("/api/ai/live-commentary")
+    async def ai_live_commentary_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.live_commentary(body.get("event") or {}, body.get("game_state"))
+
+    @app.post("/api/ai/ask")
+    async def ai_ask_route(request: Request) -> dict:
+        return ai_assistant.ask_anything(str((await _body(request)).get("question") or ""))
+
+    @app.post("/api/ai/feedback")
+    async def ai_feedback_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.record_feedback(body.get("fixture_id"), body.get("pick"), body.get("thumb"))
+
+    @app.get("/api/ai/feedback/summary")
+    def ai_feedback_summary_route() -> dict:
+        return ai_assistant.user_feedback_summary()
+
+    @app.post("/api/ai/persona")
+    async def ai_persona_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.persona_answer(body.get("persona") or "veteran", body.get("pick") or {})
+
+    @app.post("/api/ai/match-preview")
+    async def ai_match_preview_route(request: Request) -> dict:
+        return ai_assistant.match_preview((await _body(request)).get("game") or {})
+
+    @app.post("/api/ai/bias")
+    async def ai_bias_route(request: Request) -> dict:
+        return ai_assistant.spot_bias((await _body(request)).get("user_picks"))
+
+    @app.post("/api/ai/simulate")
+    async def ai_simulate_route(request: Request) -> dict:
+        return ai_assistant.simulate_game((await _body(request)).get("game") or {})
+
+    @app.post("/api/ai/memory")
+    async def ai_memory_post_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.remember_user_fact(body.get("kind") or "note", body.get("value") or "")
+
+    @app.get("/api/ai/memory")
+    def ai_memory_route() -> dict:
+        return ai_assistant.recall_user_context()
+
+    @app.post("/api/ai/game-chat")
+    async def ai_game_chat_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.game_chat(body.get("fixture_id"), body.get("question") or "",
+                                      body.get("game_data"))
+
+    @app.post("/api/ai/upset-finder")
+    async def ai_upset_finder_route(request: Request) -> dict:
+        return ai_assistant.upset_finder((await _body(request)).get("fixtures"))
+
+    @app.post("/api/ai/player-analysis")
+    async def ai_player_analysis_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.player_analysis(body.get("player") or "", body.get("stats"))
+
+    @app.post("/api/ai/league-analysis")
+    async def ai_league_analysis_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.league_analysis(body.get("league") or "", body.get("games"))
+
+    @app.get("/api/ai/lessons")
+    def ai_lessons_route() -> dict:
+        return ai_assistant.ai_lessons()
+
+    @app.post("/api/ai/acca-explainer")
+    async def ai_acca_explainer_route(request: Request) -> dict:
+        body = await _body(request)
+        return ai_assistant.acca_explainer(body.get("legs"), body.get("candidates"))
+
+    # --- Engines (§12 D)
+    @app.get("/api/engines")
+    def engines_route() -> dict:
+        return engines.engines_status()
+
+    @app.post("/api/engines/run")
+    async def engines_run_route(request: Request) -> dict:
+        return engines.run_all_engines((await _body(request)).get("game_data"))
+
+    @app.post("/api/engines/teach")
+    async def engines_teach_route(request: Request) -> dict:
+        return engines.teach_engines((await _body(request)).get("engine_results"))
+
+    # --- Analysis (§12 E)
+    @app.post("/api/analysis/deep")
+    async def analysis_deep_route(request: Request) -> dict:
+        return analysis.deep_analysis((await _body(request)).get("game") or {})
+
+    @app.post("/api/analysis/charts")
+    async def analysis_charts_route(request: Request) -> dict:
+        return analysis.charts((await _body(request)).get("game_or_league") or {})
+
+    @app.post("/api/analysis/h2h")
+    async def analysis_h2h_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.head_to_head(body.get("team_a") or "", body.get("team_b") or "",
+                                    body.get("matches") or [])
+
+    @app.post("/api/analysis/player-to-watch")
+    async def analysis_player_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.player_to_watch(body.get("game") or {}, body.get("players") or [])
+
+    @app.post("/api/analysis/streaks")
+    async def analysis_streaks_route(request: Request) -> dict:
+        return analysis.streaks((await _body(request)).get("matches") or [])
+
+    @app.post("/api/analysis/what-moved")
+    async def analysis_what_moved_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.what_moved(body.get("game") or {}, body.get("baseline_lambdas"),
+                                  body.get("current_lambdas"), body.get("factors"))
+
+    @app.post("/api/analysis/compare")
+    async def analysis_compare_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.compare_teams(body.get("team_a") or "", body.get("team_b") or "",
+                                     body.get("history") or [])
+
+    @app.post("/api/analysis/league")
+    async def analysis_league_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.league_profile(body.get("league") or "", body.get("matches") or [])
+
+    @app.post("/api/analysis/team")
+    async def analysis_team_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.team_profile(body.get("team") or "", body.get("matches") or [],
+                                    body.get("positions"))
+
+    @app.post("/api/analysis/manager")
+    async def analysis_manager_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.manager_profile(body.get("manager") or "", body.get("matches") or [])
+
+    @app.post("/api/analysis/referee")
+    async def analysis_referee_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.referee_profile(body.get("referee") or "", body.get("matches") or [])
+
+    @app.post("/api/analysis/stadium")
+    async def analysis_stadium_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.stadium_profile(body.get("stadium") or "", body.get("matches") or [])
+
+    @app.post("/api/analysis/season")
+    async def analysis_season_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.season_probabilities(body.get("league_table") or [],
+                                            body.get("remaining") or [],
+                                            int(body.get("simulations") or 10000))
+
+    @app.get("/api/analysis/lab/theories")
+    def analysis_lab_theories_route() -> list[dict]:
+        return analysis.list_theories()
+
+    @app.post("/api/analysis/lab")
+    async def analysis_lab_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.test_theory(body.get("theory") or "", body.get("matches") or [])
+
+    @app.post("/api/analysis/market-trends")
+    async def analysis_market_trends_route(request: Request) -> dict:
+        body = await _body(request)
+        return analysis.market_trends(body.get("graded_locks") or [], int(body.get("days") or 30))
+
+    # --- Personal (§12 F)
+    @app.post("/api/news/scan")
+    async def news_scan_route(request: Request) -> dict:
+        return personal.scan_news((await _body(request)).get("items"))
+
+    @app.get("/api/brief")
+    def brief_route() -> dict:
+        return personal.daily_brief(_all_fixtures(), safe_acca.safe_acca(candidates(hub, wait=False)),
+                                    accuracy.lessons_summary())
+
+    @app.get("/api/paper-bankroll")
+    def paper_bankroll_route() -> dict:
+        return personal.PaperBankroll.load().status()
+
+    @app.post("/api/paper-bankroll/bet")
+    async def paper_bankroll_bet_route(request: Request) -> dict:
+        body = await _body(request)
+        book = personal.PaperBankroll.load()
+        out = book.record_bet(body.get("fixture_id"), body.get("selection"),
+                              body.get("prob"), body.get("odds"),
+                              body.get("stake"), body.get("market"))
+        book.save()
+        return out
+
+    @app.post("/api/paper-bankroll/settle")
+    async def paper_bankroll_settle_route(request: Request) -> dict:
+        body = await _body(request)
+        book = personal.PaperBankroll.load()
+        out = book.settle_bet(body.get("fixture_id"), bool(body.get("won")), body.get("selection"))
+        book.save()
+        return out
+
+    @app.post("/api/follow")
+    async def follow_route(request: Request) -> dict:
+        return {"followed": personal.follow_team((await _body(request)).get("team") or "")}
+
+    @app.get("/api/followed")
+    def followed_route() -> dict:
+        return {"followed": personal.followed_teams()}
+
+    @app.post("/api/smart-alerts")
+    async def smart_alerts_route(request: Request) -> dict:
+        body = await _body(request)
+        return {"alerts": personal.smart_alerts(body.get("followed") or personal.followed_teams(),
+                                                body.get("events") or [])}
+
+    @app.get("/api/match/{sport_id}/{fixture_id}/why")
+    def why_route(sport_id: str, fixture_id: str) -> dict:
+        _ready(hub)
+        return personal.why_page(_game_from_prediction(sport_id, fixture_id))
+
+    @app.post("/api/head-to-head")
+    async def head_to_head_route(request: Request) -> dict:
+        body = await _body(request)
+        return personal.head_to_head_league(body.get("rdk"), body.get("book"), body.get("ours"))
+
+    @app.get("/api/ghosts")
+    def ghosts_route() -> list[dict]:
+        return personal.ghost_bettors()
+
+    @app.get("/api/ghosts/bankrolls")
+    def ghosts_bankrolls_route() -> list[dict]:
+        return personal.ghost_bankrolls()
+
+    @app.post("/api/ghosts/pick")
+    async def ghosts_pick_route(request: Request) -> dict:
+        body = await _body(request)
+        return personal.ghost_pick(body.get("persona") or "", body.get("candidates") or [])
+
+    @app.post("/api/lineup/predict")
+    async def lineup_predict_route(request: Request) -> dict:
+        body = await _body(request)
+        return personal.predicted_lineup(body.get("team") or "", body.get("history") or [])
+
+    @app.post("/api/lineup/check")
+    async def lineup_check_route(request: Request) -> dict:
+        body = await _body(request)
+        return personal.self_check(body.get("predicted_xi") or [], body.get("real_xi") or [],
+                                  body.get("team"), body.get("fixture_id"))
+
+    @app.post("/api/frontpage")
+    async def frontpage_route(request: Request) -> dict:
+        body = await _body(request)
+        return personal.personal_frontpage(body.get("profile") or {}, body.get("fixtures"))
+
+    # --- AppNav (§12 G, incl. section buttons)
+    @app.get("/api/nav")
+    def nav_route() -> dict:
+        return appnav.nav_data(_all_fixtures(), (live.view().get("events") or []),
+                               safe_acca.safe_acca(candidates(hub, wait=False)), brief_ready=True)
+
+    @app.get("/api/today")
+    def today_route() -> dict:
+        return appnav.today_games(_all_fixtures())
+
+    @app.get("/api/games-by-day")
+    def games_by_day_route(day: str) -> dict:
+        return appnav.games_by_day(_all_fixtures(), day)
+
+    @app.get("/api/search/teams")
+    def search_teams_route(q: str = "") -> list:
+        names = sorted({f.get("home") for f in _all_fixtures()} | {f.get("away") for f in _all_fixtures()} - {None})
+        return appnav.search_teams(q, [{"name": n} for n in names if n])
+
+    @app.get("/api/search/fighters")
+    def search_fighters_route(q: str = "") -> list:
+        return appnav.search_fighters(q, [])
+
+    @app.get("/api/filters")
+    def filters_get_route() -> dict:
+        return appnav.load_filters()
+
+    @app.post("/api/filters")
+    async def filters_post_route(request: Request) -> dict:
+        return appnav.save_filters(await _body(request))
+
+    @app.get("/api/refresh-status")
+    def refresh_status_route() -> dict:
+        return appnav.refresh_status(hub, live.view())
+
+    @app.get("/api/game-card")
+    def game_card_route(fixture_id: str) -> dict:
+        found = _find_fixture(fixture_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Fixture not found: {fixture_id}")
+        return appnav.game_card(found)
+
+    @app.get("/api/quick-peek")
+    def quick_peek_route(fixture_id: str) -> dict:
+        return appnav.quick_peek(fixture_id, _all_fixtures())
+
+    @app.get("/api/position")
+    def position_get_route() -> dict:
+        return appnav.last_position()
+
+    @app.post("/api/position")
+    async def position_post_route(request: Request) -> dict:
+        body = await _body(request)
+        return appnav.save_position(body.get("view") or "", body.get("fixture_id"))
+
+    @app.get("/api/home-screen-help")
+    def home_screen_help_route() -> dict:
+        return appnav.home_screen_help()
+
+    @app.post("/api/voice-nav")
+    async def voice_nav_route(request: Request) -> dict:
+        return appnav.voice_nav(str((await _body(request)).get("transcript") or ""))
+
+    @app.get("/api/widget")
+    def widget_route() -> dict:
+        return appnav.widget_data(_all_fixtures(), live.view().get("events") or [],
+                                  safe_acca.safe_acca(candidates(hub, wait=False)))
+
+    @app.get("/api/calendar-events")
+    def calendar_events_route(team: list[str] | None = None) -> list[dict]:
+        return appnav.calendar_events(_all_fixtures(), team)
+
+    @app.get("/api/where-to-watch")
+    def where_to_watch_route(fixture_id: str) -> dict:
+        found = _find_fixture(fixture_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Fixture not found: {fixture_id}")
+        return appnav.where_to_watch(found)
+
+    @app.get("/api/private-key/status")
+    def private_key_status_route() -> dict:
+        return appnav.private_api_key_status()
+
+    @app.post("/api/private-key/auth")
+    async def private_key_auth_route(request: Request) -> dict:
+        return {"ok": appnav.api_key_auth(str((await _body(request)).get("key") or ""))}
+
+    @app.get("/api/backup/status")
+    def backup_status_route() -> dict:
+        return appnav.backup_status()
+
+    @app.post("/api/backup/run")
+    async def backup_run_route(request: Request) -> dict:
+        return appnav.run_backup(bool((await _body(request)).get("force")))
+
+    @app.get("/api/share-card")
+    def share_card_route(fixture_id: str) -> dict:
+        found = _find_fixture(fixture_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Fixture not found: {fixture_id}")
+        return appnav.share_card(found)
+
+    @app.get("/api/sections/buttons")
+    def sections_buttons_route(league: list[str] | None = None,
+                               sport: list[str] | None = None) -> dict:
+        return appnav.section_buttons(league, sport)
+
+    @app.post("/api/sections/filter")
+    async def sections_filter_route(request: Request) -> list:
+        body = await _body(request)
+        try:
+            return appnav.apply_filter(body.get("section") or "", body.get("filter") or {},
+                                       body.get("items") or [])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     return app
+
+
+def _form_letters(sport_obj, competition: str | None, team: str | None) -> list:
+    """Last-5 W/D/L letters for the 100-Check engine, from real matches."""
+    if sport_obj is None or not team:
+        return []
+    rows = [m for m in getattr(sport_obj, "matches", [])
+            if (not competition or m["competition"] == competition)
+            and (m["home"] == team or m["away"] == team)][-5:]
+    out = []
+    for m in rows:
+        scored, conceded = (m["hg"], m["ag"]) if m["home"] == team else (m["ag"], m["hg"])
+        out.append("W" if scored > conceded else "L" if scored < conceded else "D")
+    return out
 
 
 def _ready(hub: Hub) -> None:
@@ -645,6 +1344,10 @@ def _background_cycle(hub: Hub) -> None:
     settle(hub)
     try:
         accuracy.grade_finished(hub)
+        # SUPER AI Teacher learns from the newly graded games every cycle.
+        from app import superteacher as _teacher
+
+        _teacher.teach_from_accuracy()
     except Exception:  # noqa: BLE001 - grading must never break the cycle
         log.exception("accuracy grading failed")
     push.check_alerts(cands)

@@ -654,3 +654,623 @@ Files to push next (changed since GitHub commit 4bebb9d):
 - The .co.uk zips are still tried first on every load; if that host
   becomes reachable again from Render, history silently goes back to the
   fuller sample and `history_source` will say so.
+
+## 10. HELIX — the "100x" power-up (9 Dec 2026, evening — uncommitted, not pushed)
+
+Ricardo said: "I want to make it 100x better than ours." That is the
+go-ahead for this build, in the local clone only — nothing pushed, nothing
+deployed, Ricardo's BETS untouched, no key values anywhere.
+
+**Honest framing first: accuracy cannot be 100x.** Our server is at
+~63% right result on 436 games; 100x that would be 6300%, which is
+impossible. The "100x" in HELIX is in learning speed, depth, coverage
+and speed — how fast the system learns after every game, how many
+signals it weighs, how many sports it learns on, and how fast it loads.
+Accuracy is still earned game by game on RDK's own locked record, which
+starts at 0, and is reported honestly. No guaranteed accuracy is claimed
+anywhere in this build.
+
+**The new mode is called HELIX.** Not ZEUS, not Godmode — HELIX, for the
+way it spirals: every game leaves a DNA fingerprint, every graded game
+tightens the next prediction, and the Teacher re-weights the whole
+ensemble from what actually happened. HELIX is the umbrella over all
+seven items below plus the three original features. `/api/status` now
+carries a `helix` block (mode, Teacher runs, 20 ensemble models,
+history-cache rows, Boxing Brain graded fights).
+
+### 10.1 What landed
+
+1. **SUPER AI Teacher** (`app/superteacher.py`, `GET /api/superteacher`,
+   `POST /api/superteacher/grade`, `POST /api/superteacher/teach`).
+   Grades/re-weights the ensemble from per-model graded outcomes, pauses
+   any model under 40% right over 20+ games, logs every correction with
+   what changed and why, and calibrates confidence brackets from the
+   locked record. `recheck_acca()` re-checks Safe Acca legs against the
+   live board before kick-off and drops legs that fell under 70% or got
+   trap-flagged, naming the reason. The Teacher runs automatically after
+   grading in the background cycle and on `POST /api/accuracy/grade`.
+   It never changes a locked prediction — only what the system trusts next.
+2. **20-model ensemble** (`app/ensemble.py`, `GET /api/ensemble?fixture_id=…`).
+   Weighted vote across Dixon-Coles, RDK AI, Elo/ClubElo, form, xG,
+   H2H, home advantage, fatigue/rest, motivation, weather, referee,
+   Walters true price, sharp money, market blend, momentum, defence,
+   attack, set-piece, lineups, late goals. Models with no data are
+   excluded and listed as missing, never invented. Weights are learned
+   from graded outcomes (`learn_weights`), paused models get weight 0.
+   Honest limit, stated in the route: until per-model graded records
+   diverge, Dixon-Coles / RDK AI / Elo share the base prediction.
+3. **100-Check Match Analysis Engine** (`app/check100.py`,
+   `GET /api/match/{sport}/{fixture_id}/analysis`). Exactly 100 scored
+   checks in six sections (A Form 20, B Goals & xG 20, C H2H 15,
+   D Injuries/lineups 15, E Motivation/timing/fatigue 15,
+   F Weather/pitch/referee/odds 15), each pass/fail/missing. Verdict
+   BET / WATCH / TRAP from the pass rate, missing rate and top
+   probability; 30+ missing checks cap the verdict at WATCH.
+4. **Per-sport Super Brains** (`app/superbrain.py`, extended).
+   `learn_sport_game()` + `brains()` cover basketball, American
+   football, ice hockey, baseball, tennis, boxing, MMA and cricket —
+   per-team win rates and hit % from graded winner outcomes.
+   Football keeps its per-league Dixon-Coles re-fit. `/api/superbrain`
+   now returns leagues and brains together.
+5. **Live in-play re-pricing** (`app/live_reprice.py`,
+   `GET /api/live/reprice`). Detects score changes (goals) and finishes
+   from the live feed, re-prices the 1X2 triple by a stated rule
+   (0.15 win-probability shift per goal of difference, scaled by time
+   left), and logs every re-price with before/after numbers. Red cards
+   and injuries are explicitly "not in this feed" — the ESPN scoreboard
+   does not carry them, so none are claimed.
+6. **Persistent history cache + faster cold start**
+   (`app/history_cache.py`; `app/hub.py`; `app/sports/football.py`).
+   Finished matches are saved in `app.storage` (Postgres `rdk_kv`
+   mirror when DATABASE_URL is set, capped at 20,000 rows, deduped),
+   so fitted history survives deploys instead of restarting from the
+   current season (~15 rounds) every cold start. Football loads its
+   history from the cache when the live sources return under 100
+   matches, and saves the merged history after every load. Hub now
+   loads the 9 sports in parallel (ThreadPoolExecutor, 4 workers,
+   sequential fallback) instead of one after another — a cold start
+   costs the slowest sport, not the sum. The 063cd4a fail-fast
+   (.co.uk one short attempt) is untouched.
+7. **Boxing Brain upgrade** (`app/boxing_brain.py`,
+   `GET /api/boxing/brain`, `POST /api/boxing/brain/grade`).
+   Graded fight record, per-fighter win rates and KO accuracy from
+   real results only. Confidence capped at 60% until a fighter has
+   5 graded fights, 68% under 10, 75% once proven over 10+.
+
+### 10.2 Original features — things Ricardo has never seen before
+
+8. **What-If Lab** (`app/whatif.py`, `GET/POST /api/whatif`).
+   Change one thing — star striker out, star defender out, goalkeeper
+   out, key midfielder out, returning star, heavy rain, strong wind,
+   red card at 60' — and the model re-prices the game instantly from
+   the same lambdas, showing before/after lambdas, probabilities and
+   top score, plus exactly which rule moved what and by how much.
+   Every rule is a published, fixed adjustment (e.g. striker out =
+   that team's λ × 0.80); the response says plainly that these are
+   transparent scenario rules, not measured effects.
+9. **Game DNA + Time Machine** (`app/gamedna.py`,
+   `GET /api/gamedna/{fixture_id}`, `POST /api/gamedna/{fixture_id}/snapshot`).
+   Every game gets a DNA fingerprint: 12 strands (λ home/away, form
+   gap, xG gap, sharp gap, weather, motivation, home advantage, BTTS,
+   Over 2.5, top-score probability, confidence), a 12-block visual bar
+   and a short hash code; missing strands sit at 0.5 (unknown) and are
+   listed. `dna_similarity()` scores how alike two games are, so the
+   brain can learn from similar games in other leagues. The Time
+   Machine records a snapshot at every real event (lock, odds move,
+   live re-price, Teacher correction) and replays what the model
+   thought at each moment, with every move ≥2 points naming its cause.
+   Nothing is backfilled.
+10. **The Oracle Score** (`app/oracle.py`, `GET /api/oracle?fixture_id=…`).
+    One original 0–100 score per game, built only from RDK's own
+    locked record and live signals: model strength 30%, proof from the
+    locked record 25%, ensemble agreement 20%, data quality 15%,
+    proved EV edge 10%. It always ships with a plain-English sentence,
+    a "why not higher" line naming the single biggest doubt, and the
+    real confidence bracket behind it. With no graded history and no
+    live data it scores near the middle and says it does not know yet.
+    It is a ranking of how much RDK's own evidence backs the game —
+    not a win probability, never a guarantee.
+
+### 10.3 Verification (9 Dec 2026, clean venv)
+
+- Full suite: **89 passed, 0 failures** (70 before + 19 new:
+  `tests/test_powerup.py` 13, `tests/test_originals.py` 6).
+- App starts (`SKIP_DATA_LOAD=1`): `/healthz` 200, `/api/status` 200
+  with the `helix` block, `/api/superteacher` 200, `/api/boxing/brain`
+  200, `/api/live/reprice` 200; `/api/ensemble` and the analysis route
+  honestly 404 for an unknown fixture; What-If POST re-prices
+  (λ 1.80 → 1.66 under heavy rain).
+- Secret scan of the diff: clean — no key, token, password or secret
+  values in any new or changed file (env-var names only).
+
+### 10.4 What did NOT land / honest limits
+
+- Per-model graded records do not exist yet: the ensemble's 20 models
+  share the base prediction until their graded records diverge, and
+  the Teacher's per-model grading only fires when model-level outcomes
+  are supplied. The Teacher's calibration path works from the locked
+  record today.
+- The 100-Check engine's context is thin on a cold start: form and H2H
+  come from real matches, but lineups, injuries, weather and referee
+  are missing in the free feed, so most games will carry a large
+  missing count and a WATCH verdict until those feeds exist. That is
+  the engine working, not a bug.
+- Live re-pricing covers goals only. Red cards, injuries and momentum
+  swings are not in the ESPN scoreboard feed.
+- The Oracle Score's "proof" ingredient is 0.5 (unknown) until RDK has
+  5+ graded games in a league/bracket — it cannot beat our server's
+  proof until its own locked record grows.
+- Cold-start wall time was not measured live (no deploy in this run);
+  parallel loading should cut it, but the ~9-minute figure from the
+  20:51 deploy is the last live measurement and is not superseded.
+- Boxing Brain starts at 0 graded fights; its first real grade comes
+  from a real result, never from a record comparison.
+
+### 10.5 Files to push next (changed in this run, since GitHub 063cd4a)
+
+New: `app/ensemble.py`, `app/superteacher.py`, `app/check100.py`,
+`app/boxing_brain.py`, `app/live_reprice.py`, `app/history_cache.py`,
+`app/whatif.py`, `app/gamedna.py`, `app/oracle.py`,
+`tests/test_powerup.py`, `tests/test_originals.py`.
+Changed: `app/main.py` (HELIX routes + status + Teacher in the
+background cycle), `app/hub.py` (parallel load), `app/superbrain.py`
+(per-sport brains), `app/sports/football.py` (history cache),
+`RDK_IMPROVEMENTS.md` (this section).
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+(Files from §9 — `app/integrations/football_data_org.py`, `app/store.py`,
+`tests/test_store.py`, `tests/test_cold_start.py` — are already on
+GitHub in 063cd4a; `tests/test_football_fallback.py` in 4bebb9d.)
+
+---
+
+## 11. Goal-accuracy push (9 Dec 2026, evening — uncommitted, not pushed)
+
+**Colour rule (Ricardo, 9 Dec 2026): "the colour of the app stays the same."**
+This work touches no colours, themes or styling anywhere — only Python
+modules, tests, one back-test script and this file. No CSS, no static
+assets, no palette values were read, changed or added.
+
+### 11.1 What landed
+
+- **`app/goal_accuracy.py`** (new) — the whole push in one module:
+  - xG blend: a second GoalModel fitted on real per-team xG floats
+    (`fit_xg_model`, reusing `fit_goals`/`fit_maher`), log-lambda blend
+    with w = 0.35 when xG is known for both teams, w = 0 and the label
+    "goals-only, no xG" when it is missing for either team. xG is never
+    invented.
+  - Player adjustments: `apply_player_adjustments()` using the published
+    What-If rules. The rules now live here as the single canonical copy;
+    `app/whatif.py` imports `RULES` from this module (its API and
+    behaviour are unchanged).
+  - Lineup re-pricing: `reprice_on_lineup()` — star scorer in the XI =
+    no change, star missing = striker-out rule (own λ × 0.80),
+    first-choice keeper missing = goalkeeper-out rule (opponent λ × 1.20);
+    unknown lineups = capped with the exact banner
+    `[AWAITING LINEUP TELEMETRY — GOAL CONFIDENCE CAPPED]` and no change.
+  - Weather: `weather_adjust()` — rain ≥ 5mm both λ × 0.92, wind ≥ 40 km/h
+    both × 0.95, stacking; `None` inputs = "weather unknown, no adjustment".
+  - Miss learning: `learn_from_miss()` — classifies with
+    `accuracy._classify_miss`, records a lesson (misses only, when a
+    fixture id is given), counts miss reasons per league, updates the
+    per-league total-goals correction divisor (clamped 0.95–1.05) and the
+    cumulative goal bias. Per-model re-weighting was **not** duplicated:
+    that stays with the SUPER AI Teacher
+    (`superteacher.teach_from_model_results`).
+  - Correction semantics, stated plainly: the stored factor is a **divisor**
+    (`adjusted λ = λ / correction`). Predicting too few goals lowers it,
+    which lifts future lambdas; predicting too many raises it. 1.0 = none.
+- **`app/superbrain.py`** — `learn_from_game()` now stores per-team
+  home/away goal rates (`teams` in the league entry, exposed via
+  `team_home_away_rates()` and in the returned `team_rates`), and goal
+  bias is now the real cumulative mean of (actual total − predicted
+  total) over games where the predicted total is actually known
+  (`goal_bias_sum` / `goal_bias_n`). It accepts the match date
+  (`played`) instead of stamping every row with today. `diagnostics()`
+  now also reports `miss_counts`, `correction` and `teams_tracked`.
+- **`app/accuracy.py`** — `grade_finished()` now extracts the locked
+  total expected goals from the lock's `probs` dict
+  (`lambda_home` + `lambda_away`, or `expected_*` / `lambda_total`) via
+  `_predicted_lambda_total()` and passes it to `learn_from_game()` instead
+  of `None`; and every newly graded game calls
+  `goal_accuracy.learn_from_miss()` (with `update_goal_bias=False`, so
+  the game's bias is counted once, by `learn_from_game`). Lesson
+  recording moved into `learn_from_miss` (misses only — one lesson per
+  miss, as before). Both calls are wrapped so grading never crashes.
+- **`scripts/backtest_goals.py`** (new) — held-out back-test, same
+  protocol as `scripts/backtest.py` (train before 2025-08-01, test
+  2025-08-01 to 2026-06-15, six .co.uk zips). `scripts/backtest.py`
+  is untouched. Output: `data/backtest_goals.json`.
+- **`tests/test_goal_accuracy.py`** (new) — 22 tests: xG blend
+  (w = 0.35 moves λ toward the xG λ; w = 0 when missing), player-out
+  λ moves (striker × 0.80, keeper opp × 1.20), lineup re-price (star in
+  XI no change, star out applies the rule, capped banner when no
+  lineup), weather (rain/wind factors, `None` = no change), miss
+  learning (tooFewGoals lowers the correction, clamped at 0.95–1.05;
+  exact hits change nothing; goal bias is cumulative), grading wiring
+  (locked lambdas reach the Super Brain), and back-test protocol
+  (train/test split strictly by date, refit rows strictly before the
+  block start — no leakage).
+
+### 11.2 Back-test results (run 9 Dec 2026, this run, from the 6 zips)
+
+Protocol: 8 leagues (E0, E1, D1, SP1, I1, F1, N1, P1). A = one static
+pre-season fit. B = walk-forward expanding refit every 30 days on games
+finished before the block starts. C = B + per-league total-goals
+correction learned only from test games already scored (clamped
+0.95–1.05). Exact = top-1 scoreline. Every number below comes from
+`data/backtest_goals.json` in this run — none is invented or estimated.
+
+| League | A: result / exact top-1 (n) | B: result / exact top-1 (n) | C: result / exact top-1 (n) |
+|---|---|---|---|
+| Premier League | 46.49% / 11.99% (342) | 47.44% / 11.05% (371) | 47.44% / 10.51% (371) |
+| Championship | 43.29% / 12.34% (462) | 44.32% / 13.07% (528) | 44.32% / 13.83% (528) |
+| Bundesliga | 54.78% / 9.93% (272) | 56.38% / 9.73% (298) | 56.04% / 10.40% (298) |
+| La Liga | 51.75% / 14.33% (342) | 51.62% / 15.41% (370) | 51.89% / 16.49% (370) |
+| Serie A | 51.46% / 13.45% (342) | 51.34% / 12.37% (372) | 51.34% / 12.63% (372) |
+| Ligue 1 | 50.74% / 9.93% (272) | 49.66% / 10.47% (296) | 49.66% / 9.46% (296) |
+| Eredivisie | 52.57% / 12.87% (272) | 52.70% / 13.51% (296) | 52.70% / 12.16% (296) |
+| Primeira Liga | 54.04% / 13.60% (272) | 56.57% / 14.14% (297) | 55.89% / 12.46% (297) |
+| **Overall** | **50.04% / 12.38% (2576), log loss 1.0066** | **50.60% / 12.55% (2828), log loss 1.0047** | **50.53% / 12.45% (2828), log loss 1.0055** |
+
+Top-3 / top-5 cover overall: A 32.03% / 48.87%, B 32.21% / 49.22%,
+C 32.32% / 49.47%. Best single league exact top-1 anywhere: La Liga,
+variant C, 16.49%.
+
+Two honest caveats on the comparison. First, B and C scored 2,828 games
+against A's 2,576 because the expanding refits learn newly promoted
+teams, so B/C cover games A had to skip as "team unknown" — the
+variants are not scored on identical sets, and that coverage gain is
+part of what refitting buys. Second, variant C's correction saturated:
+it ended the window pinned at the 0.95 floor in 7 of 8 leagues (F1
+0.98), because tooFewGoals misses outnumbered tooManyGoals throughout
+— so C was effectively B with a fixed ~5% lambda lift, and it bought
+nothing (+0.00 / −0.10 points of exact top-1 vs B). A wider clamp or a
+per-team correction was not tested and is not claimed.
+
+### 11.3 Verdict on the 20% exact top-1 target: NOT reached
+
+**20% was not reached.** Overall exact top-1 is 12.38% (A), 12.55% (B),
+12.45% (C) — the walk-forward refit gained +0.17 points and the
+miss-learned correction gained nothing over it. The target of 20%, and
+the "elite" band of 20–25%, remain a long way off on this corpus, and
+no league got closer than 16.49% (La Liga, C). This is reported
+plainly; no league was cherry-picked and nothing was backfilled.
+
+Why exact top-1 has a ~20–25% ceiling: the top scoreline itself usually
+carries only ~10–13% of the probability mass (e.g. 1-1 at ~11–12%),
+because Poisson probability spreads across many plausible scorelines.
+Calling the single most likely score 20% of the time would need the
+model's λ to be nearly exact for both teams in almost every game, in a
+sport where one deflection or one red card moves the score. Result
+accuracy (50–51%) and top-5 cover (~49%) are the numbers that move
+first; exact top-1 is the last and hardest to move, and 25% would be
+elite precisely because it is near the practical ceiling for this
+model family.
+
+### 11.4 What is still missing to reach 20%
+
+- **Real per-match xG.** The xG blend is built and unit-tested, but it
+  cannot be measured on the .co.uk corpus (no xG in those CSVs) and is
+  not live anywhere: it needs PitchAPI shot xG aggregated per match
+  and team (free tier, `PITCHAPI_KEY` in Render, set by Ricardo), then
+  a back-test that fits the xG model on past seasons' shot xG and
+  scores it the same way. Until that data flows, the blend's value is
+  unknown, not assumed.
+- **Scorer and lineup history.** The player/lineup levers are built and
+  unit-tested, but unmeasured for the same reason: no scorers or XIs in
+  the .co.uk CSVs. Measuring them needs a lineup feed covering the
+  current season — API-Football's free plan only covers seasons
+  2022–2024, so current-season lineups are not available on it (label
+  that, never claim otherwise) — plus a history of who actually
+  started and scored, per match, to test whether "star out" really
+  moves goals by the published ×0.80 rather than some other amount.
+  The What-If rules remain transparent scenario rules, not measured
+  effects, until that history exists.
+- **A correction that does not saturate.** Variant C pinned at the
+  0.95 floor in 7 of 8 leagues. Either the step (0.01/miss) is too
+  coarse for a season of ~300 games per league, or the model's
+  under-prediction of totals is structural (time decay, Dixon-Coles
+  shrinkage) rather than something a single per-league divisor can
+  fix. The next honest test is a per-team or per-venue correction, or
+  re-fitting the total-goals level directly — measured the same way,
+  on the same held-out window, before anything is claimed.
+- **Everything in §7 still applies** (Odds API key, Sportmonks
+  unverified, Understat bot-blocked, FBref unreachable, live exact
+  7–9% in Ricardo's BETS).
+
+### 11.5 Verification (9 Dec 2026, clean venv)
+
+- `python -m pytest` — **295 passed, 0 failures**. Note on the count:
+  the brief for this work recorded 89 tests before it started; the
+  suite measured 89 at the start of this run, and 295 at the end
+  because further test files landed in the same clone during this run
+  from other work in progress (not this push). This push adds 22 tests
+  (`tests/test_goal_accuracy.py`); all 295 pass together, including
+  the pre-existing files.
+- Variant A reproduces the baseline in `data/backtest_results.json`
+  exactly (50.04% result, 12.38% exact top-1, n = 2576, log loss
+  1.0066) — the back-test protocol is the same one, not a new one.
+- Back-test runtime: ~4.5 minutes for all three variants (96 league
+  fits). `data/backtest_goals.json` is the machine-readable record.
+- Secret scan of the diff: clean — no key, token, password or secret
+  values in any new or changed file (env-var names only). The six
+  .co.uk zips were downloaded to `data/cache/football/` (gitignored,
+  never committed, never in any push manifest).
+
+### 11.6 Files changed in this push (uncommitted, not pushed)
+
+New: `app/goal_accuracy.py`, `scripts/backtest_goals.py`,
+`tests/test_goal_accuracy.py`, `data/backtest_goals.json`.
+Changed: `app/accuracy.py` (locked lambdas + miss-learning wiring),
+`app/superbrain.py` (team home/away rates, real goal bias, diagnostics),
+`app/whatif.py` (imports RULES from `goal_accuracy`; behaviour unchanged),
+`RDK_IMPROVEMENTS.md` (this section).
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+No colours changed anywhere. Ricardo's BETS was not touched.
+
+## 12. "Add all together" — God Mode 2, AI, Engines, Analysis, Personal, AppNav, section buttons (9 Dec 2026, evening — uncommitted, not pushed)
+
+Ricardo: "Add all together everything you said and add to the RDK BETS",
+then "Add it I trust you but the colour of the app stays the same",
+then "Buttons yes". Built by five parallel workers in the local clone
+(goal-accuracy §11, God Mode, AI, Engines/Analysis, Personal/AppNav),
+integrated by the coordinator: all new routes wired into `app/main.py`,
+full suite re-run, smoke-tested live in-process, secret-scanned.
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+
+**Colour rule (Ricardo, hard rule): the app's colours stay exactly the
+same.** No page, button, card or header was recoloured; no new palette
+was added; no theme picker exists. The only colour-adjacent item in the
+plan — the dark navy / neon green / gold Photo Look palette
+(`appnav.theme()`, §12 G item 21) — was **skipped** and is recorded
+below as skipped, with a test asserting its absence
+(`test_personal_appnav.py`). The pre-existing `theme_color` in the
+web-manifest route in `app/main.py` was not touched. Navigation and
+layout changes are fine; colours are not.
+
+### 12.1 What landed — A. God Mode rebuild (`app/godmode2.py`, 39 tests)
+
+- Levels 1–10 (`score_level`): points budget model 0–3, EV 0–2, sharp
+  0–2, Teacher 0–2, form 0–1; trap-flagged capped at 2. Level 10 only
+  when all five agree (model ≥80%, edge ≥3.5%, sharp within 5 points,
+  Teacher approves, form agrees) — stated in `LEVEL_10_RULE`.
+- Live God Mode (`live_rescan`): goals re-price via `live_reprice`
+  with before/after logged; red cards/injuries return "not in this
+  feed", pick unchanged.
+- Sharp Money Radar (`sharp_move`): Pinnacle move ≥5 points in 1h, or
+  Pinnacle-vs-soft disagreement ≥10 points; direction is `None` unless
+  flagged (a real bug found and fixed in testing).
+- Teacher vetting (`vet_pick`/`vet_picks`): second opinion + trap
+  check on every pick; failures dropped with a named reason.
+- God Mode history: frozen picks only (unlocked picks refused),
+  graded via accuracy locks, win rate + ROI by league/market, losses
+  shown, starts at 0, never backfilled.
+- GOD MODE X: all six checks (70%+, edge >3.5%, sharp agreeing, no
+  trap, Teacher approved, locked before kick-off), max 2 picks,
+  honest "no X today" with near-misses listed.
+- Time Machine: scores only matches dated ≤ the chosen date, asserts
+  no future data is used (tested: a future 95% pick is excluded).
+- God Mode Builder (`build_godmode`): user rules {markets, min_prob,
+  leagues, max_legs, sport}, re-filter/re-level/re-vet instantly.
+- God Mode for every sport: level caps from the per-sport brain —
+  ungraded 6, small sample 8, proved (20+ games, 60%+) 10.
+- Best-odds line shopping, streaks from graded history only, Silent
+  God Mode (alerts only Level 10 / X).
+
+### 12.2 What landed — B/C. AI upgrades + AI Analysis (`app/ai_assistant.py`, 47 tests)
+
+Voice AI (text response ready for TTS, `audio_generated: false` — no
+audio is claimed), voice input intent parsing (never invents a team),
+self-debate (FOR + AGAINST from the pick's own numbers, fail rate
+1−prob), researcher (supplied news only, every claim source-tagged,
+"no team news available" when empty), coach (learns safe vs
+high-profit from graded paper picks, warns on coin-toss markets),
+live commentary, ask-it-anything (general answers labelled "not a
+prediction", prediction questions routed to the model, never "I
+can't"), thumbs up/down (stored; labelled "thumbs inform the coach,
+not the model"), 4 personas with an identical `numbers` block
+(tested), match previews, bias spotter (favourite-team over-pick,
+chasing after losses, market fixation — counts, graded record only),
+deterministic game simulator (labelled a story from the
+probabilities), AI memory, per-game chat (numbers only, "not known,
+not guessed" otherwise), upset finder (model-vs-book gap, biggest
+first), player analysis, league analysis, AI lessons (from the locked
+record), acca explainer (one sentence per leg + swap or "no swap
+passes the checks").
+
+### 12.3 What landed — D. Engines (`app/engines.py`, part of 32 tests)
+
+12 named engines, each a pure function with its own score/win rate:
+Form, xG, H2H, Injury & Lineup, Weather & Pitch, Referee, Fatigue &
+Travel, Motivation, Sharp Money, Trap, Late Goals, Set-Piece &
+Goalkeeper. Missing data returns score `None` + "missing: <what>",
+never invented. Teacher pause rule (under 40% over 20+ games, same
+constants as the ensemble) via `teach_engines` / `record_engine_result`,
+persisted in `engine_results.json`. One real bug found and fixed: the
+Fatigue engine's rest/travel signs were inverted.
+
+### 12.4 What landed — E. Analysis (`app/analysis.py`, part of 32 tests)
+
+Deep Analysis (11 plain-English sections, each source-labelled,
+BET/WATCH/TRAP + "what could go wrong"), charts (form last 10, goals
+with real-xG overlay only, odds movement, accuracy by league/market/
+confidence with losses shown), proper H2H, Player to Watch, streaks,
+"what moved this score?", compare any two teams (labelled
+HYPOTHETICAL), league/team/manager/referee/stadium profiles, season
+probabilities (Monte Carlo, 10,000 simulations, labelled SIMULATED,
+deterministic per seed), Analysis Lab (6 fixed theories, "supported /
+not supported / too few games", nothing tuned on the test set), market
+trends over the last 30 days from graded locks only.
+
+### 12.5 What landed — F. News / Daily / Personal (`app/personal.py`, part of 66 tests)
+
+News scanner (kind → model inputs moved, source always named, empty =
+"no team news available"), Morning Daily Brief (best 5 picks, 3 traps,
+acca, overnight changes, `generated_at`), PaperBankroll (£1,000
+pretend, Quarter-Kelly stakes, stop-loss pause after −£200 in a day,
+paper only), follow teams + smart alerts (lineup change / star out /
+sharp move, followed teams only), why-page per game, head-to-head
+league RDK vs bookies vs Ricardo's BETS (locked/graded records only;
+Ricardo's BETS used **only** if its published locked record is
+supplied as an argument, otherwise "not available in RDK — not
+invented"), Ghost Bettors (5 personas, £1,000 pretend each, stated
+rules), predicted lineups + self-check ("no lineup data" when thin),
+personal front page (followed teams first; no profile = default order,
+and says so).
+
+### 12.6 What landed — G. Navigation / App (`app/appnav.py`, part of 66 tests)
+
+Nav data (Today/Calendar/Live/Acca/AI counts), today + games-by-day
+(pinned teams first), team/fighter search, persistent filters and
+continue-where-you-left-off (via `app.storage`), refresh status
+("updating…" state), thin game cards, quick peek, home-screen help
+(iOS/Android steps, no public link, app stays private), voice
+navigation, widget data, calendar events (dicts only, no external
+write), Where-to-Watch (small static broadcaster map; unknown =
+"broadcaster not listed", never a guessed link; "No live video in
+this app" labelled), private API key (env var, hash-only compare,
+value never returned), hourly auto-backup (locks/lessons/bankroll via
+the storage mirror), one-tap share card (private, no public link
+created). The frontend hook-up waits on the routes below — the
+existing `app/static/js/app.js` was **not** rewritten.
+
+**Skipped — colours stay the same, per Ricardo:** `theme()` Photo
+Look palette (G item 21) was not built. No `theme()` function, no
+palette, no theme picker anywhere in `appnav.py`; a test asserts its
+absence.
+
+### 12.7 Section buttons — "Buttons yes" (Ricardo, 9 Dec 2026)
+
+`appnav.section_buttons()` returns the spec for all 9 sections —
+Today, Calendar, Live, Acca, AI, God Mode, ZEUS, HELIX, Analysis,
+Boxing — each with its own filter buttons (league / market /
+confidence / sport, plus "Show all" reset). Every button is
+`size: "large"`, 48px tap target, and the spec contains **no colour
+values at all**. `apply_filter(section, filter, items)` actually
+filters: league = exact case-insensitive match; market maps labels to
+real keys (Over 1.5→`o15`, BTTS→`btts_y`, Over 2.5→`o25`, Double
+Chance→`1X`/`X2`) on candidates and fixtures; confidence accepts 70
+or 0.70 on fixture `confidence` (%) and candidate `probability`
+(0–1); sport matches case-insensitively. Unknown section/kind/market
+or non-numeric confidence raises `ValueError` so a dead button fails
+loudly (route returns 400). 9 tests cover the buttons.
+
+### 12.8 Routes wired (coordinator, `app/main.py`)
+
+All new routes are registered in `create_app` (section "§11/§12
+wiring"); every module's `ROUTES`/route-spec table was followed.
+God Mode 2: `GET /api/godmode2`, `/x`, `/levels`, `/history`,
+`/streaks`, `/sport/{sport}`; `POST /api/godmode2/live-rescan`,
+`/sharp`, `/grade`, `/time-machine`, `/best-odds`, `/alerts`.
+AI: `POST /api/ai/voice-answer`, `/voice-input`, `/debate`,
+`/research`, `/coach`, `/live-commentary`, `/ask`, `/feedback`,
+`/persona`, `/match-preview`, `/bias`, `/simulate`, `/memory`,
+`/game-chat`, `/upset-finder`, `/player-analysis`,
+`/league-analysis`, `/acca-explainer`; `GET /api/ai/feedback/summary`,
+`/memory`, `/lessons`. Goal accuracy: `GET
+/api/goal-accuracy/backtest` (reads `data/backtest_goals.json`),
+`POST /api/goal-accuracy/reprice`. Engines: `GET /api/engines`,
+`POST /api/engines/run`, `/teach`. Analysis: `POST
+/api/analysis/deep`, `/charts`, `/h2h`, `/player-to-watch`,
+`/streaks`, `/what-moved`, `/compare`, `/league`, `/team`,
+`/manager`, `/referee`, `/stadium`, `/season`, `/lab`,
+`/market-trends`; `GET /api/analysis/lab/theories`. Personal:
+`POST /api/news/scan`; `GET /api/brief`, `/paper-bankroll`,
+`/followed`, `/ghosts`, `/ghosts/bankrolls`; `POST
+/api/paper-bankroll/bet`, `/settle`, `/follow`, `/smart-alerts`,
+`/head-to-head`, `/ghosts/pick`, `/lineup/predict`, `/lineup/check`,
+`/frontpage`; `GET /api/match/{sport}/{fixture_id}/why`. AppNav:
+`GET /api/nav`, `/today`, `/games-by-day`, `/search/teams`,
+`/search/fighters`, `/filters`, `/refresh-status`, `/game-card`,
+`/quick-peek`, `/position`, `/home-screen-help`, `/widget`,
+`/calendar-events`, `/where-to-watch`, `/private-key/status`,
+`/backup/status`, `/share-card`, `/sections/buttons`; `POST
+/api/filters`, `/position`, `/voice-nav`, `/private-key/auth`,
+`/backup/run`, `/sections/filter`.
+
+Two wiring bugs found and fixed by the coordinator during smoke
+testing (not by weakening anything): (1) `sections/filter` returned
+a list but was annotated `-> dict`, so FastAPI rejected it — fixed to
+`-> list`; (2) `goal-accuracy/reprice` unpacked dict returns from
+`apply_player_adjustments` / `weather_adjust` as tuples — fixed to
+read their `lambda_home`/`lambda_away` fields. Both verified live in
+the smoke test below.
+
+### 12.9 Verification (9 Dec 2026, clean venv, coordinator)
+
+- `python -m pytest` — **295 passed, 0 failures** (89 before this
+  whole evening's work; +206 tests: goal accuracy 22, God Mode 2 39,
+  AI 47, Engines/Analysis 32, Personal/AppNav 66). Workers reported
+  flaky/order-dependent failures in each other's in-progress files
+  during concurrent runs; the final suite passes cleanly, including
+  after the coordinator's wiring edits.
+- App boots (`SKIP_DATA_LOAD=1`, TestClient): `/healthz` 200,
+  `/api/status` 200. Smoke-tested 23 GET routes (all 200) and 11 POST
+  routes (all 200) covering every new area, e.g. `/api/engines`,
+  `/api/godmode2/x` ("no X today", honest empty state),
+  `/api/godmode2/history` (0 graded), `/api/ai/lessons`,
+  `/api/paper-bankroll` (£1,000), `/api/ghosts`, `/api/nav`,
+  `/api/sections/buttons`, `/api/goal-accuracy/backtest`
+  (12.38% / 12.55% / 12.45% exact, matching §11),
+  `/api/goal-accuracy/reprice` (striker-out 1.80 → 1.44, heavy rain
+  ×0.92 → 1.32), `/api/voice-nav` ("show live scores" → live),
+  `/api/private-key/auth` with a wrong key → `{"ok": false}`.
+  Routes needing real fixtures (why-page, game-card, where-to-watch)
+  were not smoke-tested live because `SKIP_DATA_LOAD=1` loads no
+  fixtures — they 404 honestly on an unknown fixture id, as designed.
+- Secret scan of the diff: clean — no key, token, password or secret
+  values in any new or changed file (env-var names only). The six
+  .co.uk zips (5.3 MB) sit in `data/cache/football/` (gitignored,
+  never committed, never in any push manifest).
+- Colour check: no colour values added anywhere in the new modules;
+  the only `theme_color` hit is the pre-existing web-manifest setting
+  in `app/main.py`, untouched.
+- HELIX intact: SUPER AI Teacher, 20-model ensemble, 100-Check,
+  per-sport brains, live re-price, history cache, Boxing Brain,
+  What-If Lab, Game DNA + Time Machine, Oracle Score — none regressed
+  (their routes and tests still pass; `/api/superteacher` and
+  `/api/boxing/brain` return 200 in the smoke test).
+
+### 12.10 NOT landed (honest list)
+
+- **Live video:** no live video in the app — Where-to-Watch gives
+  broadcaster names/links only where known; the rest is labelled.
+- **Real odds where no feed exists:** best-odds / sharp radar return
+  "no book prices for this game" when no prices exist; nothing is
+  guessed.
+- **Sportmonks PSxG:** paid add-on — never claimed; the Goalkeeper
+  engine uses real conceded rates, not PSxG.
+- **Voice AI audio:** the AI returns text ready for TTS
+  (`audio_generated: false`); no audio file is produced.
+- **Frontend buttons:** the section-button *specs and filters* are
+  live as API data (`GET /api/sections/buttons`,
+  `POST /api/sections/filter`); the existing `app/static/js/app.js`
+  was not rewritten, so the buttons do not yet render in the phone UI
+  — that is the remaining frontend step, and it must use the existing
+  colours.
+- **Ricardo's BETS head-to-head numbers:** the endpoint exists, but
+  it only uses Ricardo's BETS' published locked record if supplied as
+  an argument; nothing was copied in, and it returns "not available —
+  not invented" otherwise.
+- **xG blend / player / lineup levers measured:** still unmeasured on
+  a real corpus (see §11.4) — built and unit-tested only.
+- **20% exact:** not reached — see §11.3 (best variant 12.55%).
+
+### 12.11 Files changed in this push (uncommitted, not pushed)
+
+New: `app/godmode2.py`, `app/ai_assistant.py`, `app/engines.py`,
+`app/analysis.py`, `app/personal.py`, `app/appnav.py`,
+`app/goal_accuracy.py`, `scripts/backtest_goals.py`,
+`tests/test_godmode2.py`, `tests/test_ai_assistant.py`,
+`tests/test_engines_analysis.py`, `tests/test_personal_appnav.py`,
+`tests/test_goal_accuracy.py`, `data/backtest_goals.json`.
+Changed: `app/main.py` (all §11/§12 routes wired),
+`app/accuracy.py`, `app/superbrain.py`, `app/whatif.py`
+(goal-accuracy wiring, §11), `RDK_IMPROVEMENTS.md` (§11 + this §12).
+Already on GitHub in `4bebb9d` / `063cd4a` — do NOT re-list as new:
+`app/integrations/football_data_org.py`, `app/store.py`,
+`tests/test_store.py`, `tests/test_cold_start.py`,
+`tests/test_football_fallback.py` (local git HEAD is stale; remote
+head is `063cd4a` — verify against the remote before pushing).
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+No colours changed anywhere. Ricardo's BETS was not touched.

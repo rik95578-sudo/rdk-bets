@@ -40,12 +40,30 @@ class Hub:
         self._refreshing = False
 
     def load(self) -> None:
-        sports: dict[str, object] = {}
-        for factory in FACTORIES:
+        # Sports are independent: load them in parallel so a cold start
+        # costs the slowest sport, not the sum of all nine. RDK AI is
+        # built afterwards, once, from the finished snapshot.
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _load_one(factory):
             sport = factory()
             log.info("loading %s", sport.id)
             sport.load()
-            sports[sport.id] = sport
+            return sport
+
+        sports: dict[str, object] = {}
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for sport in pool.map(_load_one, FACTORIES):
+                    sports[sport.id] = sport
+        except Exception:  # noqa: BLE001 - a failed parallel load falls back to sequential
+            log.exception("parallel load failed; retrying sequentially")
+            sports = {}
+            for factory in FACTORIES:
+                sport = factory()
+                log.info("loading %s", sport.id)
+                sport.load()
+                sports[sport.id] = sport
         with self._lock:
             self.sports = sports
             self.loaded = True

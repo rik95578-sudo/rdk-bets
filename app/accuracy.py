@@ -147,6 +147,42 @@ def record_lesson(fixture_id, predicted, actual, reason) -> None:
     _write(LESSONS_FILE, lessons[-500:])
 
 
+def _predicted_lambda_total(lock: dict) -> float | None:
+    """Total expected goals stored on the lock, if any.
+
+    Locks store their probabilities in ``probs``; callers that priced the
+    game from a goal model also store the lambdas there, under
+    ``lambda_home``/``lambda_away`` (or ``expected_home``/``expected_away``,
+    or a ``lambda_total``/``total_goals`` number). Returns the total, or
+    None when the lock carries no lambdas — never invented.
+    """
+    probs = lock.get("probs") or {}
+    if not isinstance(probs, dict):
+        return None
+    for key in ("lambda_total", "total_goals"):
+        value = probs.get(key)
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    pairs = (("lambda_home", "lambda_away"), ("expected_home", "expected_away"),
+             ("expected_goals_home", "expected_goals_away"))
+    for home_key, away_key in pairs:
+        if probs.get(home_key) is not None and probs.get(away_key) is not None:
+            try:
+                return float(probs[home_key]) + float(probs[away_key])
+            except (TypeError, ValueError):
+                return None
+    expected = probs.get("expected")
+    if isinstance(expected, dict) and expected.get("home") is not None and expected.get("away") is not None:
+        try:
+            return float(expected["home"]) + float(expected["away"])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def grade_finished(hub) -> int:
     """Grade every lock whose game should have finished. Never changes the
     locked prediction itself. Returns the number of games newly graded."""
@@ -205,17 +241,32 @@ def grade_finished(hub) -> int:
                      "exact_correct": exact, "actual_score": actual,
                      "market_results": markets})
         graded += 1
-        if not result_correct or not exact:
-            record_lesson(lock["fixture_id"], predicted, actual,
-                          _classify_miss(predicted, actual))
+        predicted_lambda = _predicted_lambda_total(lock)
+        # Goal-accuracy miss learning: classify, record the lesson (misses
+        # only), count the miss reason and move the league's total-goals
+        # correction. Never crash grading.
+        try:
+            from app import goal_accuracy
+
+            goal_accuracy.learn_from_miss(
+                lock.get("league") or "", predicted, actual, predicted_lambda,
+                fixture_id=lock["fixture_id"], result_correct=result_correct,
+                exact_correct=exact, update_goal_bias=False)
+        except Exception:  # noqa: BLE001
+            pass
         # Super Brain: learn from every graded game, never crash grading.
+        # The locked lambdas are passed where the lock stored them, so
+        # goal bias is the real mean (actual - predicted) total, not None.
+        # learn_from_game owns the goal-bias update (see update_goal_bias
+        # above), so the same game is never counted twice.
         try:
             from app import superbrain
 
             superbrain.learn_from_game(
                 lock.get("league") or "", lock.get("home"), lock.get("away"),
                 predicted, actual,
-                predicted_lambda=None, actual_goals=hg + ag)
+                predicted_lambda=predicted_lambda, actual_goals=hg + ag,
+                played=start.date() if start is not None else None)
         except Exception:  # noqa: BLE001
             pass
     if graded:
