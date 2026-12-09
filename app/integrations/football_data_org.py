@@ -12,10 +12,12 @@ from __future__ import annotations
 import logging
 import os
 import time
+from datetime import date
 
 import httpx
 
 from app import storage
+from app.naming import norm
 
 log = logging.getLogger("rdk.football_data_org")
 BASE = "https://api.football-data.org/v4"
@@ -28,6 +30,128 @@ COMPETITIONS = {
     "Championship": 2016, "Primeira Liga": 2017, "Eredivisie": 2003,
     "Brazil Serie A": 2013, "World Cup": 2000, "European Championship": 2018,
 }
+
+# football-data.org competition id -> RDK league code. Only the domestic
+# leagues map: cup / international competitions have no Dixon-Coles league.
+FDORG_LEAGUE_CODES = {
+    2021: "E0", 2014: "SP1", 2019: "I1", 2002: "D1",
+    2015: "F1", 2016: "E1", 2017: "P1", 2003: "N1",
+}
+
+_HISTORY_CACHE = "football_data_org_history.json"
+# Free plan: 10 requests a minute. Eight competitions, one request each,
+# paced so a full history load never trips the limit.
+_PACE_SECONDS = 6.0
+
+
+def current_season() -> int:
+    """football-data.org season id: the calendar year the season started."""
+    today = date.today()
+    return today.year if today.month >= 7 else today.year - 1
+
+
+def parse_fdorg_match(raw: dict, code: str) -> dict | None:
+    """One football-data.org match -> the match dict Football._load builds.
+
+    Returns None for a match with no finished score. Team names are kept
+    as the API spells them; ``norm`` drops the FC/CF/AFC prefixes when
+    Football resolves ESPN fixture names against them.
+    """
+    try:
+        score = (raw.get("score") or {}).get("fullTime") or {}
+        hg, ag = score.get("home"), score.get("away")
+        if hg is None or ag is None:
+            return None
+        played = date.fromisoformat(str(raw.get("utcDate") or "")[:10])
+        home = ((raw.get("homeTeam") or {}).get("name") or "").strip()
+        away = ((raw.get("awayTeam") or {}).get("name") or "").strip()
+        if not home or not away:
+            return None
+        return {
+            "date": played,
+            "competition": code,
+            "home": home,
+            "away": away,
+            "hg": int(hg),
+            "ag": int(ag),
+            "odds": None,
+            "season": "",
+        }
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_history_matches(season: int | None = None) -> list[dict]:
+    """Finished matches for the 8 mapped domestic leagues, current season.
+
+    This is the fallback history source for Football when the
+    football-data.co.uk zip files are unreachable (they are on Render:
+    ``[Errno 101] Network is unreachable``). Results are cached for 12
+    hours, so a restart does not re-fetch them. Returns [] — never raises —
+    when the key is unset, the API errors, or a competition serves nothing;
+    each failure is logged and noted, never silently claimed as data.
+    """
+    season = season if season is not None else current_season()
+    cache = storage.read(_HISTORY_CACHE, {})
+    if (
+        isinstance(cache, dict)
+        and cache.get("season") == season
+        and cache.get("matches")
+        and time.time() - cache.get("at", 0) < 12 * 3600
+    ):
+        out = []
+        for row in cache["matches"]:
+            parsed = parse_fdorg_match(
+                {
+                    "utcDate": row["date"],
+                    "homeTeam": {"name": row["home"]},
+                    "awayTeam": {"name": row["away"]},
+                    "score": {"fullTime": {"home": row["hg"], "away": row["ag"]}},
+                },
+                row["competition"],
+            )
+            if parsed is not None:
+                out.append(parsed)
+        return out
+    if not enabled():
+        log.info("football-data.org history skipped: %s not set", ENV_VAR)
+        return []
+    matches: list[dict] = []
+    notes: dict[str, str] = {}
+    for comp_id, code in FDORG_LEAGUE_CODES.items():
+        data = _get(f"/competitions/{comp_id}/matches",
+                    {"status": "FINISHED", "season": season, "limit": 500})
+        if isinstance(data, dict) and data.get("_error"):
+            notes[code] = data["_error"]
+            log.warning("football-data.org %s (%s) failed: %s", code, comp_id, data["_error"])
+            if "429" in data["_error"]:
+                break
+            continue
+        rows = (data or {}).get("matches") or []
+        got = 0
+        for raw in rows:
+            parsed = parse_fdorg_match(raw, code)
+            if parsed is not None:
+                matches.append(parsed)
+                got += 1
+        notes[code] = f"{got} finished matches served (season {season})"
+        time.sleep(_PACE_SECONDS)
+    storage.write(_HISTORY_CACHE, {
+        "at": time.time(), "season": season, "notes": notes,
+        "matches": [
+            {"date": m["date"].isoformat(), "competition": m["competition"],
+             "home": m["home"], "away": m["away"], "hg": m["hg"], "ag": m["ag"]}
+            for m in matches
+        ],
+    })
+    log.info("football-data.org history: %s matches across %s leagues (%s)",
+             len(matches), len(FDORG_LEAGUE_CODES), notes)
+    return matches
+
+
+def _match_key(match: dict) -> tuple:
+    return (match["date"].isoformat() if hasattr(match["date"], "isoformat") else str(match["date"]),
+            match["competition"], norm(match["home"]), norm(match["away"]))
 
 
 def enabled() -> bool:

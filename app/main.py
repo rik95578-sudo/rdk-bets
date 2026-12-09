@@ -251,11 +251,24 @@ def create_app(
         from app import weather
         from app.integrations import api_football, odds_api
 
+        football = hub.snapshot().get("football")
+        football_status = None
+        if football is not None:
+            football_status = {
+                "available": bool(getattr(football, "available", False)),
+                "degraded": bool(getattr(football, "degraded", False)),
+                "history_source": getattr(football, "history_source", "unknown"),
+                "matches": len(getattr(football, "matches", []) or []),
+                "leagues_fitted": len(getattr(football, "models", {}) or {}),
+                "fixtures": len(getattr(football, "fixtures", []) or []),
+                "data_through": getattr(football, "data_through", None),
+                "error": getattr(football, "error", None),
+            }
         return {"data_loaded": hub.loaded, "loaded_at": hub.loaded_at, "refreshing": hub._refreshing,
                 "storage": storage.status(), "snapshot": {"responses": snapshot.count()},
                 "live": live.status(), "odds_api": odds_api.status(), "api_football": api_football.status(),
                 "pitchapi": pitchapi.status(), "football_data_org": football_data_org.status(),
-                "sportmonks": sportmonks.status(),
+                "sportmonks": sportmonks.status(), "football": football_status,
                 "weather": weather.status() if callable(weather.status) else weather.status}
 
     @app.get("/health", response_model=Health)

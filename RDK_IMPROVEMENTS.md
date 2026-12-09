@@ -457,7 +457,114 @@ New: `app/zeus.py`, `app/accuracy.py`, `app/superbrain.py`, `app/safe_acca.py`,
 Changed: `app/main.py` (routes + background cycle + status), `app/config.py`
 (env-var reads only).
 
-Unchanged: `app/models/goals.py`, `app/sports/football.py`, `app/godmode.py`
+Unchanged: `app/models/goals.py`, `app/godmode.py`
 (except calls into the new modules), `app/storage.py`, `app/access.py`,
 `requirements.txt`, `README.md` (except a short ZEUS/accuracy section),
 and **Ricardo's BETS (`all-sports-predictions`) — never touched**.
+(`app/sports/football.py` was unchanged by the 9 Dec daytime work, then
+changed by the evening Football fixtures fix — see §9.)
+
+---
+
+## 9. Football fixtures fix (9 Dec 2026, evening — uncommitted, not pushed)
+
+### What was wrong (verified live 20:26 GMT, 9 Dec 2026)
+
+The Football tab on https://rdk-bets.onrender.com showed
+"Couldn't load fixtures — football-data.co.uk did not return enough
+results", even after Try again / reload. Basketball worked (80 NBA
+fixtures). Deploy logs showed the same cause: background football-data
+downloads failing `[Errno 101] Network is unreachable` for
+football-data.co.uk data.zip files (seasons 2122 and 2223).
+
+Root cause, in `app/sports/football.py` (`Football._load`):
+
+- Football's history came from **one host only**: six season zips from
+  `https://www.football-data.co.uk/mmz4281/{season}/data.zip`.
+- When all six failed, `matches` was 0, and `_load` raised
+  `RuntimeError("football-data.co.uk did not return enough results")`
+  because of the `len(matches) < 100` check.
+- `load()` caught that and set `available = False`, so the frontend
+  short-circuited (`app/static/js/app.js`: `sport.available === false`
+  → show `sport.error`) and never even asked for fixtures.
+- The fixtures themselves come from **ESPN's scoreboard, which was
+  returning 200 OK** — but `_load_fixtures()` never ran, because it sits
+  after the history load, and it also skipped any league with no fitted
+  model (`if code not in self.models: continue`).
+- Extra aggravation: the Docker image ships no `data/cache`
+  (`.dockerignore` excludes it) and Render's free disk is wiped on every
+  deploy, so a cold start has no stale zip cache to fall back on
+  (`cached_bytes` does return stale cache on failure — but only if a
+  cache file exists).
+
+### What changed
+
+- **`app/integrations/football_data_org.py`** — new `fetch_history_matches()`
+  (plus `parse_fdorg_match()` and `current_season()`): finished matches
+  for the 8 mapped domestic leagues (E0, E1, SP1, I1, D1, F1, P1, N1)
+  via the football-data.org API (`FOOTBALL_DATA_ORG_KEY`, env var only),
+  one season (the current one), `limit=500`, paced at 6s per request so
+  the free plan's 10 requests/minute is never tripped. Results are cached
+  12 hours in storage (`football_data_org_history.json`). Returns `[]`,
+  never raises, when the key is unset or the API fails; a 429 stops the
+  loop and keeps what was already fetched.
+- **`app/sports/football.py`** — `_load()` now:
+  - tries the .co.uk zips first (extracted unchanged into
+    `_matches_from_football_data_co_uk()`),
+  - tops history up from football-data.org when under 100 matches
+    (deduped by date + league + normalised teams),
+  - **never raises for thin history**. `degraded = len(matches) < 100`
+    is recorded with `history_source`; models are fitted for whatever
+    leagues have ≥80 rows.
+  - **always loads fixtures from ESPN**, even with zero history:
+    `_load_fixtures()` no longer skips leagues without a model, and
+    `_resolve_fixture_team()` adds fixture teams to the name index when
+    they have no league rows, so fixtures appear and are resolvable.
+  - only raises when there are **no fixtures at all**, with an honest
+    message naming the cause — the old
+    "football-data.co.uk did not return enough results" string is gone
+    from the code path (it survives only in a comment and in tests
+    asserting it never appears).
+  - `describe()["available"]` is now `self.available`, not
+    `self.available and bool(self.models)` — a sport with fixtures is
+    available; a sport with no fitted league says so in its `model`
+    string ("ClubElo … — league history is unavailable").
+  - `predict()` no longer requires `self.models` up front. A fixture in
+    a league with no model is priced from ClubElo (`_from_elo`,
+    labelled as such), and only raises 503 when there is neither a
+    fitted model nor a ClubElo rating for the pair.
+- **`app/main.py`** — `/api/status` now includes a `football` block:
+  `available`, `degraded`, `history_source`, `matches`,
+  `leagues_fitted`, `fixtures`, `data_through`, `error`.
+- **`tests/test_football_fallback.py`** (new, 4 tests):
+  - .co.uk down + football-data.org synthetic history (190 E0 matches)
+    → league fits, fixtures load, Dixon-Coles prediction works.
+  - both history sources down + ESPN up → degraded mode, fixtures load,
+    prediction is ClubElo, no old error message.
+  - history and ESPN both down → `available` False with the honest
+    "fixtures unavailable" message.
+  - football-data.org parser + history fetch (mocked API, cached second
+    call makes no more requests).
+
+### Verification
+
+- Full suite: **64 passed** (60 before + 4 new), 0 failures.
+- App starts (`SKIP_DATA_LOAD=1`): `/healthz` and `/api/status` 200;
+  `/api/sports/football` 503 only because data loading is skipped in
+  that check, as before.
+
+### What still needs checking live (after the next deploy)
+
+- On Render, confirm `/api/status` shows `football.degraded: false`,
+  `history_source` including football-data.org, `leagues_fitted` ≥ 8,
+  and the Football tab listing fixtures. If `degraded` is still true,
+  the tab will still load (ClubElo predictions), but league models are
+  missing — check the football-data.org key and rate limit then.
+- The football-data.org free plan returns at most the current season
+  (~15 rounds in December), so fitted leagues are thinner than the old
+  six-season .co.uk sample. Predictions stay honest (confidence falls
+  with short samples), but do not compare RDK's accuracy to Ricardo's
+  BETS until its own locked record grows.
+- The .co.uk zips are still tried first on every load; if that host
+  becomes reachable again from Render, history silently goes back to the
+  fuller sample and `history_source` will say so.

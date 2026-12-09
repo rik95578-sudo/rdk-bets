@@ -26,7 +26,7 @@ from app.models.goals import (
     top_scorelines,
 )
 from app.models.metrics import devig
-from app.naming import NameIndex, norm
+from app.naming import Candidate, NameIndex, norm
 from app.sports.common import (
     Fixture,
     confidence_payload,
@@ -256,6 +256,10 @@ class Football:
         self.available = True
         self.error: str | None = None
         self.data_through: str | None = None
+        # True when league history is thin or absent and fixtures/predictions
+        # are running on the fallback path (see _load). Never fatal on its own.
+        self.degraded = False
+        self.history_source: str = "none"
 
     def load(self) -> None:
         try:
@@ -265,7 +269,14 @@ class Football:
             self.error = str(exc)
             log.exception("football load failed")
 
-    def _load(self) -> None:
+    def _matches_from_football_data_co_uk(self) -> list[dict]:
+        """Bulk history: one zip per season from football-data.co.uk.
+
+        A season that fails to download is skipped, not fatal — the caller
+        decides what to do with what came back. On Render this host is
+        unreachable (``[Errno 101] Network is unreachable``), so a cold
+        start with an empty cache gets nothing from here at all.
+        """
         matches: list[dict] = []
         for season in SEASONS:
             url = f"https://www.football-data.co.uk/mmz4281/{season}/data.zip"
@@ -318,11 +329,62 @@ class Football:
                                 "time": (row.get("Time") or "").strip(),
                             }
                         )
+        return matches
+
+    def _matches_from_football_data_org(self) -> list[dict]:
+        """Fallback history: finished matches via the football-data.org API.
+
+        Only used when the .co.uk zips returned too little. Keyed by
+        FOOTBALL_DATA_ORG_KEY (env var only); returns [] when the key is
+        unset or the API fails, never raises.
+        """
+        try:
+            from app.integrations import football_data_org
+
+            return football_data_org.fetch_history_matches()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("football-data.org history failed: %s", exc)
+            return []
+
+    def _load(self) -> None:
+        # History first, from two independent sources. The old code raised
+        # here when the .co.uk zips returned under 100 matches, which killed
+        # the whole sport — including the ESPN fixtures, which come from a
+        # different host that was working — and left the Football tab showing
+        # "football-data.co.uk did not return enough results". History is
+        # now a best-effort input; fixtures are what must not fail.
+        matches = self._matches_from_football_data_co_uk()
+        sources: list[str] = []
+        if matches:
+            sources.append("football-data.co.uk")
         if len(matches) < 100:
-            raise RuntimeError("football-data.co.uk did not return enough results")
+            fallback = self._matches_from_football_data_org()
+            seen = {
+                (m["date"], m["competition"], norm(m["home"]), norm(m["away"]))
+                for m in matches
+            }
+            added = 0
+            for row in fallback:
+                key = (row["date"], row["competition"], norm(row["home"]), norm(row["away"]))
+                if key in seen:
+                    continue
+                seen.add(key)
+                matches.append(row)
+                added += 1
+            if added:
+                sources.append(f"football-data.org (+{added})")
+                log.info("football history topped up from football-data.org: +%s matches", added)
+        self.history_source = ", ".join(sources) if sources else "none"
+        self.degraded = len(matches) < 100
+        if self.degraded:
+            log.warning(
+                "football history thin (%s matches from %s) — fixtures will load "
+                "from ESPN and predictions fall back to ClubElo where no league is fitted",
+                len(matches), self.history_source,
+            )
         matches.sort(key=lambda item: item["date"])
         self.matches = matches
-        self.data_through = matches[-1]["date"].isoformat()
+        self.data_through = matches[-1]["date"].isoformat() if matches else None
         by_comp: dict[str, list] = defaultdict(list)
         for match in matches:
             by_comp[match["competition"]].append(match)
@@ -340,7 +402,20 @@ class Football:
                     self.index.add(team, competition_id=code, competition_name=LEAGUES.get(code, code))
         self.clubelo.load()
         self._load_fixtures()
-        log.info("football ready: %s matches, %s leagues, through %s", len(matches), len(self.models), self.data_through)
+        if not self.fixtures:
+            # Only this is fatal: no fixtures from any source, so there is
+            # nothing for the tab to show. Say so plainly, naming the cause.
+            raise RuntimeError(
+                "Football fixtures unavailable — ESPN returned no fixtures and "
+                f"no league history was loaded (history: {self.history_source})."
+            )
+        self.available = True
+        self.error = None
+        log.info(
+            "football ready: %s matches (%s), %s leagues fitted, %s fixtures, through %s%s",
+            len(matches), self.history_source, len(self.models), len(self.fixtures),
+            self.data_through, " (degraded: ClubElo fallback)" if self.degraded else "",
+        )
 
     def _cached_model(self, code: str, rows: list[dict]):
         fingerprint = f"{len(rows)}:{rows[-1]['date'].isoformat()}:{sum(r['hg'] + r['ag'] for r in rows)}"
@@ -362,6 +437,24 @@ class Football:
         path.write_text(json.dumps({"fingerprint": fingerprint, "model": fitted.to_dict()}))
         return fitted
 
+    def _resolve_fixture_team(self, name: str, code: str) -> Candidate | None:
+        """Resolve an ESPN fixture team, adding it to the index if needed.
+
+        Fixtures must not depend on a fitted league model: when history is
+        thin, a team may have no league rows at all, and the fixture still
+        belongs on the tab (its prediction then comes from ClubElo).
+        """
+        try:
+            return self.index.resolve(name, code)
+        except PredictError:
+            pass
+        self.index.add(name, competition_id=code, competition_name=LEAGUES.get(code, code))
+        try:
+            return self.index.resolve(name, code)
+        except PredictError:
+            log.info("unmatched fixture team %s (%s)", name, code)
+            return None
+
     def _load_fixtures(self) -> None:
         odds_by_key = self._fixture_odds()
         today = date.today()
@@ -369,8 +462,6 @@ class Football:
         fixtures: list[Fixture] = []
         seen: set[tuple] = set()
         for slug, code in ESPN_LEAGUES:
-            if code not in self.models:
-                continue
             current = scoreboard("soccer", slug, max_age_hours=6)
             days = calendar_days(current, today, horizon)
             payloads = [current] if current else []
@@ -396,11 +487,9 @@ class Football:
                         continue
                     start = comp.get("date") or event.get("date")
                     day = (start or "")[:10]
-                    try:
-                        home_row = self.index.resolve(home, code)
-                        away_row = self.index.resolve(away, code)
-                    except PredictError:
-                        log.info("unmatched fixture %s vs %s", home, away)
+                    home_row = self._resolve_fixture_team(home, code)
+                    away_row = self._resolve_fixture_team(away, code)
+                    if home_row is None or away_row is None:
                         continue
                     ident = (code, day, home_row.name, away_row.name)
                     if ident in seen:
@@ -561,14 +650,23 @@ class Football:
         return found
 
     def describe(self) -> dict:
+        model = (
+            "Dixon-Coles for a shared league; ClubElo plus a Dixon-Coles scoreline grid for European ties"
+            if self.models
+            else "ClubElo plus a Dixon-Coles scoreline grid — league history is unavailable, "
+                 "so no domestic league is fitted right now"
+        )
         return {
             "id": self.id,
             "name": self.name,
             "description": self.description,
             "participant": self.participant,
-            "available": self.available and bool(self.models),
+            # Available means the tab has fixtures. A sport with no fitted
+            # league is degraded, not dead: its fixtures still load from
+            # ESPN and its predictions come from ClubElo.
+            "available": self.available,
             "error": self.error,
-            "model": "Dixon-Coles for a shared league; ClubElo plus a Dixon-Coles scoreline grid for European ties",
+            "model": model,
             "data_through": self.data_through,
             "competitions": self.competitions(),
         }
@@ -628,11 +726,12 @@ class Football:
         fixture_id: str | None = None,
         **_ignored,
     ) -> dict:
-        if not self.available or not self.models:
+        if not self.available:
             raise PredictError(self.error or "Football data is not loaded.", status=503)
         odds = None
         start = None
         time_label = None
+        fixture_competition_name: str | None = None
         if fixture_id:
             fixture = self.by_id.get(fixture_id)
             if fixture is None:
@@ -642,6 +741,7 @@ class Football:
             home_row = self.index.resolve(fixture.home, fixture.competition_id)
             away_row = self.index.resolve(fixture.away, fixture.competition_id)
             competition = fixture.competition_id
+            fixture_competition_name = fixture.competition_name
             odds = fixture.odds
             start = fixture.start_time
             fixture_id = fixture.id
@@ -656,10 +756,14 @@ class Football:
                 start = fixture.start_time
                 fixture_id = fixture.id
                 competition = competition or fixture.competition_id
+                fixture_competition_name = fixture.competition_name
         if home_row.competition_id == away_row.competition_id and home_row.competition_id in self.models:
             return self._same_league(home_row, away_row, odds, start, fixture_id)
         pair = self._elo_pair(home_row.name, away_row.name)
         if pair is not None:
+            # Degraded path: the league has no fitted model (its history
+            # source was down), so the prediction is ClubElo, labelled as
+            # such by _from_elo — never a silent Dixon-Coles number.
             return self._from_elo(
                 home_row.name,
                 away_row.name,
@@ -667,10 +771,17 @@ class Football:
                 pair[1],
                 start,
                 fixture_id,
-                competition_id=None,
-                competition_name=f"{home_row.competition_name} vs {away_row.competition_name}",
+                competition_id=competition if fixture_competition_name else None,
+                competition_name=fixture_competition_name
+                or f"{home_row.competition_name} vs {away_row.competition_name}",
             )
-        return self._cross_league(home_row, away_row, start, fixture_id)
+        if home_row.competition_id in self.models and away_row.competition_id in self.models:
+            return self._cross_league(home_row, away_row, start, fixture_id)
+        raise PredictError(
+            f"No fitted league model and no ClubElo rating for {home_row.name} vs {away_row.name} — "
+            "league history is unavailable right now, so this fixture cannot be priced.",
+            status=503,
+        )
 
     def _try_resolve(self, name: str):
         try:
