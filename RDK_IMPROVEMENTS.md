@@ -1274,3 +1274,50 @@ Already on GitHub in `4bebb9d` / `063cd4a` — do NOT re-list as new:
 head is `063cd4a` — verify against the remote before pushing).
 NOT pushed, NOT deployed — the parent agent decides the push/deploy.
 No colours changed anywhere. Ricardo's BETS was not touched.
+
+## 13. Auto bug-fix + auto-update + emergency manual controls (9 Dec 2026, evening — uncommitted, not pushed)
+
+Ricardo: "I want something for the bugs and updates to do that automatically and for emergency manually" — automatic by default, manual emergency override when he needs it.
+
+### 13.1 What landed
+
+New module `app/selfheal.py`, wired into `app/main.py`:
+
+- **Auto health monitor** — `health_check(sports, loaded)` checks every sport's availability, fixture count and error, plus whether the app has finished loading. It runs every minute from the `_tick` loop (60s cadence, never crashes the tick) and every background cycle, plus on demand via `POST /api/selfheal/check`. Every check is logged to `selfheal_health_log.json` via `app.storage` (Postgres mirror when DATABASE_URL is set), capped at 500 entries.
+- **Auto bug detection + safe auto-remedies** — a fixed whitelist only (`ALLOWED_REMEDIES` in `app/selfheal.py`): `neutralise_stale_error`, `wait_cold_start`, `retry_once_fail_fast`, `mark_degraded_use_other_source`, `backoff_use_cache`, `retry_espn_once`, `show_updating_message`. Detection covers: stale snapshot (old fatal error, e.g. "football-data.co.uk did not return enough results" — neutralised serve-time to the updating message, reusing the rule already in `app/main._neutralise_stale_sports`, not duplicated), cold start not loaded (wait + re-check, never crash), a sport failing to load (retry once fail-fast, then degraded + fixtures from the other source, never the old fatal error), 429 rate-limit (back off, use cached data, retry next cycle), empty fixtures (retry ESPN once, then the honest "updating" message).
+- **Auto-update pipeline** — `update_check(current_sha, latest_sha, changed_files, test_count, tests_passed, tests_failed)` records a read-only GitHub-main check and the diff summary. A commit is "ready to deploy" ONLY when it is newer AND the test suite passed with zero failures. Recorded via `POST /api/selfheal/update-check`.
+- **Emergency manual controls** — all behind the existing access-hash gate, every action logged with when:
+  - `POST /api/emergency/pause` — pause auto-updates and auto-fixes (manual controls still work).
+  - `POST /api/emergency/resume` — resume automatic mode.
+  - `POST /api/emergency/rollback` — restore the last known-good snapshot from Postgres/local storage (entries put back into the live snapshot cache; the stored copy is never changed; returns an error and changes nothing when there is no snapshot to restore).
+  - `POST /api/emergency/redeploy` — marks ready-to-deploy and returns the exact Render manual-deploy steps ("Deploy latest commit", never a specific commit). It does NOT call Render's API and does NOT deploy anything itself.
+  - `GET /api/emergency/status` — auto mode on/off, last health check, last auto-fix, last update check, last emergency action + when.
+  - `GET /api/emergency` — plain-English Emergency page data: what's working, what's broken, what the auto-fix did, and the four big buttons (Pause / Resume / Rollback / Redeploy) with what each one does, in plain English.
+  - `GET /api/selfheal/health` — public-ish summary: ok/loaded, sports available, last fix. `/api/status` now also carries a `selfheal` block.
+
+### 13.2 Auto-fix rules and hard limits
+
+- Auto-remedies NEVER delete data, NEVER change a locked prediction, NEVER change an env var, NEVER spend money, NEVER push code. The forbidden list is written in the module (`FORBIDDEN`) and in §13.1 above.
+- **NO AUTO-DEPLOY — this is the rule, in code and in writing:** `update_check` sets `auto_deploy: False` always. A deploy needs Ricardo's go-ahead or the manual emergency redeploy button, and even then the deploy itself happens by hand on the Render dashboard. The app never deploys itself.
+- Pause stops auto-fix (problems are reported only, nothing is applied); resume turns it back on. Rollback never deletes anything and never touches locked predictions.
+- Colours are not touched anywhere in this module or its routes.
+
+### 13.3 What is NOT automatic
+
+- No auto-deploy (see §13.2). No auto code changes — the update pipeline records "ready to deploy", it never writes code. No locked-prediction changes, ever. No live-video, no real odds where no feed exists, no Sportmonks PSxG (paid, never claimed) — those limits from §7/§12 still stand.
+- The health check can only see what the app can see: if a data source is down and its cache is empty, the honest answer is still "updating", not invented fixtures.
+
+### 13.4 Verification
+
+- Full suite: **312 passed, 0 failures** (295 before + 17 new in `tests/test_selfheal.py`), run in a clean venv from `requirements.txt`. One failure found during the run (a redeploy step that never said "Render" with a capital R) was fixed in the step text, not by weakening the test.
+- Boot smoke test (`SKIP_DATA_LOAD=1`): `/healthz`, `/api/status` (with `selfheal` block), `/api/selfheal/health`, `/api/emergency`, `/api/emergency/status`, `POST /api/emergency/pause|resume|redeploy`, `POST /api/selfheal/check` all 200.
+- Secret scan of the diff: clean (env-var names only). No colours changed anywhere. Ricardo's BETS was not touched.
+- Tests cover: stale sport neutralised to "updating", cold start waits, 429 backs off to cache, empty fixtures gives "updating" not a fatal error, pause stops auto-fix and resume restarts it, rollback restores a snapshot and logs it, rollback with nothing to restore changes nothing, redeploy never deploys itself, emergency status logs actions, Emergency page buttons in plain English, and the live routes.
+
+### 13.5 Files changed in this push (uncommitted, not pushed)
+
+New: `app/selfheal.py`, `tests/test_selfheal.py`.
+Changed: `app/main.py` (selfheal + emergency routes, `selfheal` block in `/api/status`, health check in the background cycle and the 1-minute `_tick` loop), `RDK_IMPROVEMENTS.md` (this §13).
+Already on GitHub in `095fdff` — do NOT re-list as new: everything in §10–§12.
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+No colours changed anywhere. Ricardo's BETS was not touched.

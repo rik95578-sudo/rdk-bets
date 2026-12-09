@@ -17,7 +17,7 @@ from app.errors import PredictError
 from app import live, push, snapshot, storage
 from app import accuracy, safe_acca, superbrain, zeus
 from app import (boxing_brain, check100, ensemble, gamedna, history_cache,
-                 live_reprice, oracle, superteacher, whatif)
+                 live_reprice, oracle, selfheal, superteacher, whatif)
 from app.integrations import football_data_org, pitchapi, sportmonks
 from app.godmode import load_cached as load_cached_candidates
 from app.chat import answer as chat_answer
@@ -154,11 +154,23 @@ def create_app(
                 import time as _time
 
                 last_save = last_ping = _time.time()
+                last_selfheal = 0.0
                 while True:
                     await asyncio.sleep(15)
                     try:
                         if live.due():
                             await asyncio.to_thread(live.poll)
+                        # Self-heal health check every minute (tick runs
+                        # every 15s; 60s cadence, never crashes the tick).
+                        if _time.time() - last_selfheal > 60:
+                            last_selfheal = _time.time()
+                            try:
+                                from app import selfheal as _sh
+
+                                sports = {sid: sport.describe() for sid, sport in hub.snapshot().items()}
+                                await asyncio.to_thread(_sh.health_check, sports, hub.loaded)
+                            except Exception:  # noqa: BLE001
+                                log.exception("self-heal tick check failed")
                         if hub.loaded and _time.time() - last_save > 180:
                             last_save = _time.time()
                             await asyncio.to_thread(snapshot.save)
@@ -325,7 +337,8 @@ def create_app(
                           "ensemble_models": len(ensemble.MODEL_NAMES),
                           "history_cache": history_cache.status(),
                           "boxing_brain_graded": boxing_brain.summary().get("graded")},
-                "ensemble_paused": [p["model"] for p in superteacher.status().get("paused") or []]}
+                "ensemble_paused": [p["model"] for p in superteacher.status().get("paused") or []],
+                "selfheal": selfheal.status()}
 
     @app.get("/health", response_model=Health)
     @app.get("/api/health", response_model=Health)
@@ -486,6 +499,55 @@ def create_app(
     @app.post("/api/superteacher/teach")
     def superteacher_teach_route() -> dict:
         return superteacher.teach_from_accuracy()
+
+    # --- Self-heal: auto bug-fix + auto-update + emergency manual controls.
+    # Automatic by default; the emergency buttons below are the manual
+    # override. Every route is behind the existing owner access-hash gate
+    # (owner_gate middleware). Nothing here auto-deploys, deletes data,
+    # changes a locked prediction, changes an env var or spends money.
+    @app.get("/api/selfheal/health")
+    def selfheal_health_route() -> dict:
+        sports = {sid: sport.describe() for sid, sport in hub.snapshot().items()}
+        return selfheal.health_summary(hub.loaded, sports)
+
+    @app.post("/api/selfheal/check")
+    def selfheal_check_route() -> dict:
+        sports = {sid: sport.describe() for sid, sport in hub.snapshot().items()}
+        return selfheal.health_check(sports, hub.loaded)
+
+    @app.post("/api/selfheal/update-check")
+    async def selfheal_update_check_route(request: Request) -> dict:
+        body = await request.json()
+        return selfheal.update_check(
+            body.get("current_sha") or "", body.get("latest_sha") or "",
+            body.get("changed_files") or [],
+            int(body.get("test_count") or 0), int(body.get("tests_passed") or 0),
+            int(body.get("tests_failed") or 0))
+
+    @app.get("/api/emergency")
+    def emergency_page_route() -> dict:
+        return selfheal.emergency_page()
+
+    @app.get("/api/emergency/status")
+    def emergency_status_route() -> dict:
+        return selfheal.emergency_status()
+
+    @app.post("/api/emergency/pause")
+    def emergency_pause_route() -> dict:
+        return selfheal.pause()
+
+    @app.post("/api/emergency/resume")
+    def emergency_resume_route() -> dict:
+        return selfheal.resume()
+
+    @app.post("/api/emergency/rollback")
+    def emergency_rollback_route() -> dict:
+        saved = storage.read(snapshot.NAME, {})
+        return selfheal.rollback(saved if isinstance(saved, dict) else {})
+
+    @app.post("/api/emergency/redeploy")
+    def emergency_redeploy_route() -> dict:
+        return selfheal.redeploy()
 
     @app.get("/api/ensemble")
     def ensemble_route(fixture_id: str, sport: str = "football") -> dict:
@@ -1327,6 +1389,15 @@ def _prewarm_snapshot(hub: Hub) -> None:
 
 
 def _background_cycle(hub: Hub) -> None:
+    # Self-heal: health check + safe auto-remedies every cycle. It must
+    # never break the cycle — a failed check is logged, not raised.
+    try:
+        from app import selfheal as _selfheal
+
+        sports = {sid: sport.describe() for sid, sport in hub.snapshot().items()}
+        _selfheal.health_check(sports, hub.loaded)
+    except Exception:  # noqa: BLE001
+        log.exception("self-heal health check failed")
     try:
         _prewarm_snapshot(hub)
     except Exception:  # noqa: BLE001
