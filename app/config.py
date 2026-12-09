@@ -35,6 +35,12 @@ class Settings:
     )
     # Optional. The free models never read this. See README.
     odds_api_key: str = os.getenv("ODDS_API_KEY", "")
+    # Optional, env-var only — never put a key value in code. Read by the
+    # ZEUS / accuracy integrations (see app/integrations/).
+    pitchapi_key: str = os.getenv("PITCHAPI_KEY", "")
+    football_data_org_key: str = os.getenv("FOOTBALL_DATA_ORG_KEY", "")
+    sportmonks_key: str = os.getenv("SPORTMONKS_KEY", "")
+    api_football_key: str = os.getenv("API_FOOTBALL_KEY", "")
     skip_data_load: bool = _flag("SKIP_DATA_LOAD", False)
     theme_color: str = "#071422"
     background_color: str = "#06101c"

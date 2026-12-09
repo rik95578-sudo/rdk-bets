@@ -15,6 +15,8 @@ from app.access import Gate, enforce, install_log_redaction, launch_start_url, r
 from app.config import settings
 from app.errors import PredictError
 from app import live, push, snapshot, storage
+from app import accuracy, safe_acca, superbrain, zeus
+from app.integrations import football_data_org, pitchapi, sportmonks
 from app.godmode import load_cached as load_cached_candidates
 from app.chat import answer as chat_answer
 from app.godmode import football_factors, candidates, god_mode, log_picks, match_centre, odds_moves, settle, simulate, snapshot_odds, tracker, value_bets
@@ -252,6 +254,8 @@ def create_app(
         return {"data_loaded": hub.loaded, "loaded_at": hub.loaded_at, "refreshing": hub._refreshing,
                 "storage": storage.status(), "snapshot": {"responses": snapshot.count()},
                 "live": live.status(), "odds_api": odds_api.status(), "api_football": api_football.status(),
+                "pitchapi": pitchapi.status(), "football_data_org": football_data_org.status(),
+                "sportmonks": sportmonks.status(),
                 "weather": weather.status() if callable(weather.status) else weather.status}
 
     @app.get("/health", response_model=Health)
@@ -313,6 +317,88 @@ def create_app(
     @app.get("/api/predict/{sport_id}/{fixture_id}", response_model=Prediction)
     def predict_fixture(sport_id: str, fixture_id: str) -> dict:
         return _predict(hub, sport_id, fixture_id=fixture_id)
+
+    @app.get("/api/zeus")
+    def zeus_route(fixture_id: str | None = None, sport: str = "football",
+                   home: str | None = None, away: str | None = None,
+                   competition: str | None = None) -> dict:
+        """ZEUS: ALPHA & OMEGA goal-precision forecast for one football fixture."""
+        if sport != "football":
+            raise HTTPException(status_code=400, detail="ZEUS forecasts football fixtures only")
+        _ready(hub)
+        try:
+            if fixture_id:
+                pred = _predict(hub, "football", fixture_id=fixture_id)
+            else:
+                pred = _predict(hub, "football", home=home, away=away, competition=competition)
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=404, detail=f"Fixture not found: {exc}") from exc
+        expected = pred.get("expected") or {}
+        lam_h = float(expected.get("home") or 1.4)
+        lam_a = float(expected.get("away") or 1.1)
+        rho = -0.1
+        try:
+            sport_obj = hub.get("football")
+            model = (getattr(sport_obj, "models", {}) or {}).get(pred.get("competition_id") or "")
+            if model is not None:
+                rho = float(model.rho)
+        except Exception:  # noqa: BLE001
+            pass
+        from app.integrations import api_football as _af
+
+        telemetry = {
+            "lineups_known": False, "xg_known": False, "xg_source": None,
+            "sportmonks": sportmonks.status().get("note") or "key set — NOT verified feeding data",
+            "api_football": str(_af.status()),
+            "odds_api": "NOT CONNECTED — no key in this app" if not settings.odds_api_key
+                         else "connected — read live from app.integrations.odds_api.status()",
+        }
+        return zeus.zeus_forecast(
+            pred.get("home") or home or "", pred.get("away") or away or "",
+            pred.get("competition_name") or pred.get("competition_id") or "",
+            pred.get("start_time"), lam_h, lam_a, rho,
+            book=None, lineup_known=False, xg_known=False, xg_source=None,
+            telemetry=telemetry)
+
+    @app.get("/api/accuracy")
+    def accuracy_route() -> dict:
+        return accuracy.accuracy_summary()
+
+    @app.get("/api/accuracy/lessons")
+    def lessons_route() -> dict:
+        return accuracy.lessons_summary()
+
+    @app.post("/api/accuracy/lock")
+    async def lock_route(request: Request) -> dict:
+        body = await request.json()
+        try:
+            return accuracy.lock_prediction(
+                body.get("fixture_id"), body.get("sport", "football"),
+                body.get("league", ""), body.get("home"), body.get("away"),
+                body.get("kickoff"), body.get("predicted_score"),
+                body.get("pick"), body.get("confidence", 50),
+                body.get("probs"), body.get("markets"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/accuracy/grade")
+    def grade_route() -> dict:
+        graded = accuracy.grade_finished(hub)
+        return {"graded": graded, **accuracy.accuracy_summary()}
+
+    @app.get("/api/acca/safe")
+    def safe_acca_route() -> dict:
+        return safe_acca.safe_acca(candidates(hub, wait=False))
+
+    @app.get("/api/football-data/backtest")
+    def football_data_backtest_route() -> dict:
+        return football_data_org.backtest()
+
+    @app.get("/api/superbrain")
+    def superbrain_route() -> dict:
+        return superbrain.diagnostics()
 
     @app.get("/api/godmode")
     def godmode_route(threshold: float = Query(0.70, ge=0.5, le=0.95), days: int = Query(7, ge=1, le=14)) -> dict:
@@ -495,6 +581,10 @@ def _background_cycle(hub: Hub) -> None:
     cands = candidates(hub, force=True)
     log_picks([c for c in cands if c["probability"] >= 0.70 and c["key"] != "draw"])
     settle(hub)
+    try:
+        accuracy.grade_finished(hub)
+    except Exception:  # noqa: BLE001 - grading must never break the cycle
+        log.exception("accuracy grading failed")
     push.check_alerts(cands)
     snapshot.save()
 
