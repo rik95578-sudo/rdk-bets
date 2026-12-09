@@ -28,6 +28,52 @@ from app.web import render_index
 log = logging.getLogger("rdk")
 STATIC = Path(__file__).resolve().parent / "static"
 
+# Shown in place of a stale snapshot's dead-sport error while the first load
+# after a deploy is still running. The snapshot is restored from Postgres
+# before hub.load() finishes, so without this the app shows the previous
+# run's fatal error ("football-data.co.uk did not return enough results")
+# as if it were today's answer — and "Try again" just re-serves the same
+# stale snapshot. The rewrite is serve-time only; the stored snapshot is
+# never changed.
+STALE_SPORT_MESSAGE = (
+    "Updating data — the first load after this deploy is still running. "
+    "Fixtures will appear when it finishes."
+)
+
+
+def _neutralise_stale_sports(path: str, text: str) -> str:
+    """Replace a stale snapshot's dead-sport error with the updating message.
+
+    Only applies to sport describe responses (/api/sports, /api/sports/<id>)
+    served while the hub is still loading. Returns the original text
+    unchanged when it is not such a response or cannot be parsed.
+    """
+    if path != "/api/sports" and not (path.startswith("/api/sports/") and path.count("/") == 3):
+        return text
+    try:
+        import json as _json
+
+        body = _json.loads(text)
+    except (ValueError, TypeError):
+        return text
+    rows = body if isinstance(body, list) else [body] if isinstance(body, dict) else None
+    if rows is None:
+        return text
+    changed = False
+    for row in rows:
+        if isinstance(row, dict) and row.get("available") is False:
+            row["error"] = STALE_SPORT_MESSAGE
+            changed = True
+    if not changed:
+        return text
+    try:
+        import json as _json
+
+        return _json.dumps(body, default=str)
+    except (TypeError, ValueError):
+        return text
+
+
 SPLASHES = [
     (1170, 2532, 390, 844, 3),
     (1179, 2556, 393, 852, 3),
@@ -156,7 +202,10 @@ def create_app(
         if not hub.loaded:
             hit = snapshot.get(key)
             if hit is not None:
-                return Response(hit[1], media_type="application/json",
+                # A stale describe must never show a previous run's fatal
+                # error as today's answer (see _neutralise_stale_sports).
+                body_text = _neutralise_stale_sports(path, hit[1])
+                return Response(body_text, media_type="application/json",
                                 headers={"X-RDK-Stale": "1", "X-RDK-Snapshot-At": str(int(hit[0])), "Cache-Control": "no-store"})
             return await call_next(request)
         response = await call_next(request)

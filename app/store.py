@@ -84,17 +84,17 @@ def _discard(path: Path) -> None:
     _meta(path).unlink(missing_ok=True)
 
 
-def http_get(url: str, timeout: float = 45.0, user_agent: str | None = None) -> bytes:
+def http_get(url: str, timeout: float = 45.0, user_agent: str | None = None, attempts: int = 3) -> bytes:
     headers = {
         "User-Agent": user_agent or settings.user_agent,
         "Accept": "*/*",
     }
     last: Exception | None = None
     with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as client:
-        for attempt in range(3):
+        for attempt in range(max(1, attempts)):
             try:
                 response = client.get(url)
-                if response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
+                if response.status_code in {429, 500, 502, 503, 504} and attempt < max(1, attempts) - 1:
                     time.sleep(1.2 * (attempt + 1))
                     continue
                 response.raise_for_status()
@@ -108,7 +108,7 @@ def http_get(url: str, timeout: float = 45.0, user_agent: str | None = None) -> 
                 raise
             except (httpx.HTTPError, httpx.TransportError) as exc:
                 last = exc
-                if attempt < 2:
+                if attempt < max(1, attempts) - 1:
                     time.sleep(1.0 * (attempt + 1))
     assert last is not None
     raise last
@@ -125,7 +125,15 @@ def cached_bytes(
     max_age_hours: float,
     timeout: float = 45.0,
     validator: Callable[[bytes], bool] | None = None,
+    attempts: int = 3,
 ) -> bytes:
+    """Fetch ``url`` once per attempt, caching the result on disk.
+
+    ``attempts`` bounds the retries: hosts that are known to be unreachable
+    from this server (football-data.co.uk on Render) should be called with
+    ``attempts=1`` and a short timeout, so a cold start does not spend a
+    minute or more on doomed retries before the fallback sources run.
+    """
     fresh = read_fresh(path, max_age_hours)
     if fresh is not None and _accept(fresh, validator):
         return fresh
@@ -134,9 +142,9 @@ def cached_bytes(
         _discard(path)
     last: Exception | None = None
     agents = [settings.user_agent, _BROWSER_UA]
-    for attempt in range(3):
+    for attempt in range(max(1, attempts)):
         try:
-            data = http_get(url, timeout=timeout, user_agent=agents[min(attempt, len(agents) - 1)])
+            data = http_get(url, timeout=timeout, user_agent=agents[min(attempt, len(agents) - 1)], attempts=1)
             if not _accept(data, validator):
                 raise ValueError(f"{url} failed validation ({len(data)} bytes, not cached)")
             _write_cache(path, data, url)

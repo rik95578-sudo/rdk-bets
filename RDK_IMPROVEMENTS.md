@@ -560,6 +560,92 @@ Root cause, in `app/sports/football.py` (`Football._load`):
   and the Football tab listing fixtures. If `degraded` is still true,
   the tab will still load (ClubElo predictions), but league models are
   missing — check the football-data.org key and rate limit then.
+
+### Second fault found after that deploy (9 Dec 2026, ~20:44 GMT)
+
+Deploy dep-dccrqmvb9u1s739uthd0 (commit 4bebb9d, "Deploy succeeded |
+Live", 20:43:07 GMT) was live, but the Football tab STILL showed the
+exact old error, zero fixtures, "All competitions" only — even after
+Try again, a 30s wait, and reload. The fix above was in the deployed
+code, so the error could not have come from the new code path: the
+string "did not return enough results" no longer exists in any live
+code path (only in a comment and in tests asserting it never appears).
+
+What actually happened — two layers, both verified in code:
+
+1. **Stale snapshot poisoning (the real second bug).** On boot the app
+   restores its API snapshot from Postgres (`snapshot.load()` in
+   `_restore()`) BEFORE `hub.load()` runs, and `hub.loaded` only flips
+   true after all 9 sports load sequentially. While not loaded, the
+   `last_known` middleware serves the snapshot for every cacheable GET
+   — including `/api/sports`, whose saved copy was written by the OLD
+   code run: football `available:false` with the old fatal error. The
+   frontend shows `sport.error` verbatim, so the user saw the old
+   error as if it were today's answer. Try again / reload just
+   re-serve the same stale snapshot. The phone makes it worse:
+   `app/static/js/app.js` also caches responses in localStorage
+   (`LSC`), including stale ones.
+2. **Cold start is minutes long, so the stale window is wide.**
+   `/healthz` at 20:44 GMT — a minute after the deploy — still said
+   `{"ok": true, "loaded": false}`. Football alone spent ~80s on
+   doomed retries: `cached_bytes` (3 attempts) × `http_get`
+   (3 attempts, with 1s/2s sleeps) per .co.uk season zip, plus the
+   fixtures.csv, before the football-data.org fallback (8 calls × 6s
+   pacing) and ~250 uncached ESPN scoreboard calls even started.
+   A 30s wait was nowhere near enough; the app self-heals once load
+   finishes (`rdk:fresh` reloads sports when /healthz says loaded),
+   but nothing told the user that.
+
+What changed for this second fault (uncommitted, not pushed):
+
+- **`app/main.py`** — new `_neutralise_stale_sports()` + `STALE_SPORT_MESSAGE`:
+  when the middleware serves a stale `/api/sports` or
+  `/api/sports/<id>` snapshot while the hub is still loading, any
+  sport with `available:false` has its `error` replaced serve-time
+  with "Updating data — the first load after this deploy is still
+  running. Fixtures will appear when it finishes." The stored
+  snapshot is never changed; healthy sports pass through unchanged.
+- **`app/store.py`** — `http_get()` and `cached_bytes()` take an
+  `attempts` parameter (default 3, unchanged behaviour elsewhere).
+  `attempts` now bounds the total retries instead of multiplying
+  (was 3 cached_bytes attempts × 3 http_get attempts).
+- **`app/sports/football.py`** — the six .co.uk season zips and
+  fixtures.csv now call `cached_bytes(..., timeout=10, attempts=1)`:
+  one short attempt each, ~80s of doomed retries removed from every
+  cold start. A cache hit is still used when one exists.
+- **`app/integrations/football_data_org.py`** — no 6s pacing sleep
+  after the last of the 8 competitions.
+- **`tests/test_cold_start.py`** (new, 6 tests): stale `/api/sports`
+  and `/api/sports/football` snapshots have the dead error rewritten
+  to the updating message (stored snapshot untouched, healthy sports
+  unchanged); `cached_bytes(attempts=1)` makes exactly one HTTP
+  attempt; the .co.uk loader makes one short attempt per season/file;
+  football-data.org pacing sleeps 7 times for 8 competitions.
+- **`tests/test_store.py`** — its `fake_get` now accepts the new
+  `attempts` keyword (same behaviour).
+
+Verification: full suite **70 passed** (64 before + 6 new), 0
+failures; app starts with `SKIP_DATA_LOAD=1`, `/healthz` 200,
+`/api/status` 200 with the football block present.
+
+Live checks NOT completed in this run (no access key available to
+this agent): `/api/status` and `/api/sports/football` are gated by
+the owner access hash, so they could not be read here — `/healthz`
+(public) was the only live endpoint read, and it said `loaded:false`
+at 20:44 GMT. After the next push + deploy, check in the signed-in
+browser: (1) during the cold start the Football tab must show the
+"Updating data…" message, never the old .co.uk error; (2) once
+`/healthz` says `loaded:true` (allow several minutes for the first
+load after a deploy — the disk cache is wiped each time), the
+Football tab must list fixtures and `/api/status` must show the
+football block as in §9 above.
+
+Files to push next (changed since GitHub commit 4bebb9d):
+`RDK_IMPROVEMENTS.md`, `app/integrations/football_data_org.py`,
+`app/main.py`, `app/sports/football.py`, `app/store.py`,
+`tests/test_store.py`, `tests/test_cold_start.py`.
+(`tests/test_football_fallback.py` is already on GitHub in 4bebb9d.)
+
 - The football-data.org free plan returns at most the current season
   (~15 rounds in December), so fitted leagues are thinner than the old
   six-season .co.uk sample. Predictions stay honest (confidence falls

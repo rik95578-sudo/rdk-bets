@@ -27,7 +27,7 @@ def test_bad_download_is_not_cached_and_a_later_zip_is(tmp_path, monkeypatch):
     calls = {"n": 0}
     good = _tiny_zip()
 
-    def fake_get(url, timeout=45, user_agent=None):
+    def fake_get(url, timeout=45, user_agent=None, attempts=3):
         calls["n"] += 1
         if calls["n"] == 1:
             return b"<!DOCTYPE html><html><body>blocked</body></html>"

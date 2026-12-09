@@ -282,7 +282,11 @@ class Football:
             url = f"https://www.football-data.co.uk/mmz4281/{season}/data.zip"
             path = cache_path("football", f"{season}.zip")
             try:
-                raw = cached_bytes(url, path, max_age_hours=settings.refresh_hours, timeout=60)
+                # Fail fast: on Render this host is unreachable, and the old
+                # 3x3 retries cost ~12s per season (~80s a cold start) before
+                # the football-data.org fallback ever ran. One short attempt;
+                # a miss here is skipped, never fatal.
+                raw = cached_bytes(url, path, max_age_hours=settings.refresh_hours, timeout=10, attempts=1)
             except Exception as exc:
                 log.warning("season %s unavailable: %s", season, exc)
                 continue
@@ -622,7 +626,8 @@ class Football:
         url = "https://www.football-data.co.uk/fixtures.csv"
         found: dict[tuple[str, str, str], tuple[float, float, float]] = {}
         try:
-            raw = cached_bytes(url, path, max_age_hours=6, timeout=30)
+            # Fail fast, as with the season zips above: one short attempt.
+            raw = cached_bytes(url, path, max_age_hours=6, timeout=10, attempts=1)
         except Exception as exc:
             log.info("fixtures.csv unavailable: %s", exc)
             return found

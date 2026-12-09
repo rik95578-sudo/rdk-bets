@@ -118,7 +118,8 @@ def fetch_history_matches(season: int | None = None) -> list[dict]:
         return []
     matches: list[dict] = []
     notes: dict[str, str] = {}
-    for comp_id, code in FDORG_LEAGUE_CODES.items():
+    items = list(FDORG_LEAGUE_CODES.items())
+    for position, (comp_id, code) in enumerate(items):
         data = _get(f"/competitions/{comp_id}/matches",
                     {"status": "FINISHED", "season": season, "limit": 500})
         if isinstance(data, dict) and data.get("_error"):
@@ -135,7 +136,8 @@ def fetch_history_matches(season: int | None = None) -> list[dict]:
                 matches.append(parsed)
                 got += 1
         notes[code] = f"{got} finished matches served (season {season})"
-        time.sleep(_PACE_SECONDS)
+        if position < len(items) - 1:
+            time.sleep(_PACE_SECONDS)
     storage.write(_HISTORY_CACHE, {
         "at": time.time(), "season": season, "notes": notes,
         "matches": [
