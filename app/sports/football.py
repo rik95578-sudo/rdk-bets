@@ -379,6 +379,31 @@ class Football:
                 sources.append(f"football-data.org (+{added})")
                 log.info("football history topped up from football-data.org: +%s matches", added)
         self.history_source = ", ".join(sources) if sources else "none"
+        # Persistent history cache (Postgres mirror when DATABASE_URL is
+        # set): fitted history survives deploys instead of restarting from
+        # the current season (~15 rounds) every cold start.
+        if len(matches) < 100:
+            try:
+                from app import history_cache
+
+                cached = history_cache.load()
+                seen = {(m["date"], m["competition"], norm(m["home"]), norm(m["away"])) for m in matches}
+                added = 0
+                for row in cached:
+                    key = (row["date"], row["competition"], norm(row["home"]), norm(row["away"]))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    matches.append({"date": _parse_date(str(row["date"])) or date.today(),
+                                    "competition": row["competition"], "home": row["home"],
+                                    "away": row["away"], "hg": row["hg"], "ag": row["ag"],
+                                    "odds": None, "ou": None, "season": None})
+                    added += 1
+                if added:
+                    sources.append(f"history cache (+{added})")
+                    self.history_source = ", ".join(sources)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("history cache unavailable: %s", exc)
         self.degraded = len(matches) < 100
         if self.degraded:
             log.warning(
@@ -388,6 +413,14 @@ class Football:
             )
         matches.sort(key=lambda item: item["date"])
         self.matches = matches
+        try:
+            from app import history_cache
+
+            history_cache.save([{"date": m["date"].isoformat(), "competition": m["competition"],
+                                 "home": m["home"], "away": m["away"], "hg": m["hg"], "ag": m["ag"]}
+                                for m in matches])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("history cache save failed: %s", exc)
         self.data_through = matches[-1]["date"].isoformat() if matches else None
         by_comp: dict[str, list] = defaultdict(list)
         for match in matches:
@@ -785,7 +818,7 @@ class Football:
         raise PredictError(
             f"No fitted league model and no ClubElo rating for {home_row.name} vs {away_row.name} — "
             "league history is unavailable right now, so this fixture cannot be priced.",
-            status=503,
+            status=422,
         )
 
     def _try_resolve(self, name: str):
@@ -842,7 +875,7 @@ class Football:
         detail = self.clubelo.error or "ClubElo ratings are not loaded."
         raise PredictError(
             f"No fitted league and no ClubElo rating for {fixture.home} vs {fixture.away}. {detail}",
-            status=503,
+            status=422,
         )
 
     def _from_elo(

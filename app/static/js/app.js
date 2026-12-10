@@ -15,6 +15,8 @@ const state = {
   error: null,
   fullMatrix: false,
   live: [],
+  predictHome: "",
+  predictAway: "",
 };
 
 if (new URLSearchParams(location.search).has("standalone")) {
@@ -69,11 +71,18 @@ async function api(path, attempt = 0) {
     window.location.replace("/");
     throw new Error("Private");
   }
-  if (response.status === 503 && attempt < 400) {
-    // The server is still loading fresh data: keep what's on screen and retry quietly.
-    setUpdating(true);
-    await sleep(6000);
-    return api(path, attempt + 1);
+  if (response.status === 503 && attempt < 10) {
+    // Only retry a 503 that is the server-still-loading signal ("Updating data"
+    // or a Retry-After header). Any other 503 means the data is unavailable,
+    // not loading, so fail at once instead of retrying for ~40 minutes.
+    const detail = body?.detail;
+    const detailText = typeof detail === "string" ? detail : detail?.message || body?.message || "";
+    const isLoadingSignal = detailText.includes("Updating data") || Boolean(response.headers.get("Retry-After"));
+    if (isLoadingSignal) {
+      setUpdating(true);
+      await sleep(6000);
+      return api(path, attempt + 1);
+    }
   }
   if (!response.ok) {
     const detail = body?.detail;
@@ -205,6 +214,16 @@ function renderSports() {
   const options = [`<option value="">All competitions</option>`].concat(comps.map((comp) => (
     `<option value="${esc(comp.id)}" ${comp.id === state.competition ? "selected" : ""}>${comp.badge ? `${esc(comp.badge)} · ` : ""}${esc(comp.name)}</option>`
   )));
+  // Rebuilding the <select> on every render can replace it while the user is
+  // choosing (a concurrent refresh discards the click). If an identical select
+  // already exists, keep it and only sync its value.
+  const existing = compEl.querySelector("#comp");
+  const optionIds = ["", ...comps.map((comp) => comp.id)];
+  if (existing && existing.options.length === optionIds.length
+    && [...existing.options].every((opt, i) => opt.value === optionIds[i])) {
+    existing.value = state.competition || "";
+    return;
+  }
   compEl.innerHTML = `<label class="kicker" for="comp">Competition</label><select id="comp" class="select">${options.join("")}</select>`;
 }
 
@@ -221,7 +240,7 @@ function renderFixtures() {
     return `<section class="card empty"><p class="kicker">Fixtures</p><h3>Nothing scheduled in this window</h3><p class="muted">You can still price any matchup from the Predict tab.</p><button class="btn" type="button" data-go="predict">Predict a matchup</button></section>`;
   }
   return state.fixtures.map((fixture) => { const lv = liveFor(fixture); return `
-    <article class="card fixture${lv && lv.state === "in" ? " is-live" : ""}">
+    <article class="card fixture${lv && lv.state === "in" ? " is-live" : ""}" data-fixture="${esc(fixture.id)}">
       ${lv ? `<p class="live-score"><span class="${lv.state === "in" ? "live-dot" : "ft"}">${lv.state === "in" ? "LIVE" : "FT"}</span> <b>${esc(lv.score_home)}–${esc(lv.score_away)}</b> ${lv.state === "in" ? esc(lv.detail || lv.clock || "") : ""}</p>` : ""}
       <div class="fixture-top">
         <p class="kicker">${fixture.badge ? `<span class="comp-badge">${esc(fixture.badge)}</span>` : ""}${esc(fixture.competition_name)}</p>
@@ -251,9 +270,9 @@ function renderPredictForm(message = "", candidates = []) {
       <h2 style="margin:0 0 8px">Name two sides</h2>
       <p class="muted">Same league or tour when you can. Boxing and MMA use public records and stay low confidence.</p>
       <form id="predict-form">
-        <div class="field"><label for="home">${homeLabel}</label><input id="home" name="home" autocomplete="off" required placeholder="${person ? "Jannik Sinner" : "Arsenal"}"></div>
+        <div class="field"><label for="home">${homeLabel}</label><input id="home" name="home" autocomplete="off" required placeholder="${person ? "Jannik Sinner" : "Arsenal"}" value="${esc(state.predictHome)}"></div>
         <div id="home-suggest"></div>
-        <div class="field"><label for="away">${awayLabel}</label><input id="away" name="away" autocomplete="off" required placeholder="${person ? "Carlos Alcaraz" : "Liverpool"}"></div>
+        <div class="field"><label for="away">${awayLabel}</label><input id="away" name="away" autocomplete="off" required placeholder="${person ? "Carlos Alcaraz" : "Liverpool"}" value="${esc(state.predictAway)}"></div>
         ${tennis ? `<div class="field"><label for="surface">Surface</label><select id="surface" class="select"><option value="">Unknown</option><option>Hard</option><option>Clay</option><option>Grass</option></select></div>
         <div class="field"><label for="best">Match length</label><select id="best" class="select"><option value="">Auto</option><option value="3">Best of 3</option><option value="5">Best of 5</option></select></div>` : ""}
         ${message ? `<p class="warn">${esc(message)}</p>${candidateHtml}` : ""}
@@ -312,7 +331,7 @@ function renderPrediction(prediction) {
   const level = prediction.confidence?.level || "low";
   return `
     <article class="card detail">
-      ${state.detailOnly ? `<button class="btn secondary back" type="button" id="back">Back to fixtures</button>` : ""}
+      <button class="btn secondary back" type="button" id="back">Back to fixtures</button>
       <div class="names">
         <div>
           <p class="kicker">${esc(prediction.competition_name || prediction.sport_name)}</p>
@@ -490,6 +509,8 @@ async function openFixture(id) {
 
 async function submitPredict(form) {
   const data = new FormData(form);
+  state.predictHome = data.get("home") || "";
+  state.predictAway = data.get("away") || "";
   const params = new URLSearchParams({
     sport: state.sport,
     home: data.get("home"),
@@ -538,14 +559,19 @@ document.body.addEventListener("click", (event) => {
     if (state.tab === "fixtures" && !state.fixtures.length) loadFixtures();
     return;
   }
+  // Clicks inside a disclosure (<details>/<summary>) must not re-open a fixture:
+  // the detail's own .pro-extra carries data-fixture, and re-opening it would
+  // re-render (and, on an unpriceable fixture, exit back to the list).
+  if (event.target.closest("details, summary")) return;
   const fixture = event.target.closest("[data-fixture]");
   if (fixture) {
+    if (fixture.closest(".detail, .pro-extra")) return;
     openFixture(fixture.dataset.fixture);
     return;
   }
   if (event.target.id === "back") {
     state.detailOnly = false;
-    state.prediction = window.innerWidth >= 960 ? state.prediction : null;
+    state.prediction = null;
     render();
     return;
   }
@@ -593,6 +619,9 @@ document.body.addEventListener("submit", (event) => {
 let suggestTimer = null;
 document.body.addEventListener("input", (event) => {
   if (event.target.id !== "home" && event.target.id !== "away") return;
+  // Remember the typed names so switching sport tab does not clear them.
+  if (event.target.id === "home") state.predictHome = event.target.value;
+  else state.predictAway = event.target.value;
   const field = event.target;
   clearTimeout(suggestTimer);
   suggestTimer = setTimeout(async () => {

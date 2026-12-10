@@ -418,7 +418,10 @@ table.matrix td { background: rgba(61, 255, 143, var(--a, 0.08)); color: var(--t
 .gm-slider span { display: flex; justify-content: space-between; font-weight: 600; margin-bottom: 6px; }
 .gm-slider b { color: var(--accent); font-size: 18px; }
 .gm-slider input[type=range] { width: 100%; accent-color: var(--accent); height: 32px; }
-.gm-markets, .tool-chips { margin: 6px 0 8px; padding: 0; }
+/* Button audit: .gm-markets / .tool-chips also carry .sports (flex + hidden
+   horizontal scroll), which clipped end chips ("Win…", "A"). Wrap instead so
+   every chip is fully visible; the main .sports row stays scrollable. */
+.gm-markets, .tool-chips { display: flex; flex-wrap: wrap; overflow-x: visible; margin: 6px 0 8px; padding: 0; }
 .gm-trained { font-size: 17px; margin: 4px 0 6px; }
 .gm-trained b { color: var(--accent); }
 .stat-row { display: grid; grid-template-columns: 1fr auto 76px; gap: 8px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--line); font-size: 14px; }

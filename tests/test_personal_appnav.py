@@ -309,8 +309,10 @@ def test_personal_frontpage_followed_teams_first_and_safe_filter():
 
 # ---------------------------------------------------------------- 10/11. nav data, today, by day
 def test_nav_data_counts():
+    from datetime import date
+    today = date.today().isoformat()
     live = [{"state": "in"}, {"state": "post"}, {"state": "in"}]
-    out = appnav.nav_data([_fx()], live, {"legs": [1, 2], "status": "safe acca"}, brief_ready=True)
+    out = appnav.nav_data([_fx(start_time=f"{today}T20:00:00+00:00")], live, {"legs": [1, 2], "status": "safe acca"}, brief_ready=True)
     assert out["tabs"]["today"]["count"] == 1
     assert out["tabs"]["live"]["count"] == 2
     assert out["tabs"]["acca"]["legs"] == 2

@@ -25,6 +25,8 @@
     call: false,
     extras: {},
     alerts: [],
+    godLimit: 80,
+    pushNote: null,
   };
   const settings = () => Object.assign({ bankroll: 100, fraction: 0.25, cap: 5 }, LS.get("rdk_bank_settings", {}));
   const bets = () => LS.get("rdk_bets", []);
@@ -46,6 +48,29 @@
     return b;
   }
   function rerender() { if (window.RDKApp) window.RDKApp.render(); }
+  // Visible inline feedback. Native dialogs (alert/prompt/confirm) are
+  // dismissed or blocked silently in some browsers/webviews, so every
+  // action in this file reports through this instead.
+  let toastTimer = null;
+  function toast(msg, action) {
+    document.querySelectorAll(".toast").forEach((t) => t.remove());
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.setAttribute("role", "status");
+    el.style.cssText = "position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:9999;background:#111827;color:#fff;padding:10px 16px;border-radius:10px;font-size:15px;box-shadow:0 4px 16px rgba(0,0,0,.4);max-width:90vw;text-align:center;";
+    el.textContent = msg;
+    if (action) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = action.label;
+      btn.style.cssText = "margin-left:10px;font-weight:700;color:#3dff8f;background:none;border:none;cursor:pointer;text-decoration:underline;";
+      btn.addEventListener("click", () => { action.onClick(); el.remove(); });
+      el.appendChild(btn);
+    }
+    document.body.appendChild(el);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.remove(), 4000);
+  }
   function when(iso) {
     if (!iso) return "";
     const d = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
@@ -144,7 +169,7 @@
     const body = S.godLoading ? `<div class="skel"></div><div class="skel"></div>`
       : S.godError ? `<section class="card error-box"><p class="warn">${esc(S.godError)}</p><button class="btn" type="button" data-gm-reload>Try again</button></section>`
       : (!picks.length && S.god?.building) ? `<section class="card empty"><h3>Crunching this week's fixtures…</h3><p class="muted">The first run after a restart takes a minute or two on the free server. This refreshes by itself.</p></section>`
-      : picks.length ? picks.slice(0, 80).map((p) => pickCard(p)).join("")
+      : picks.length ? picks.slice(0, S.godLimit).map((p) => pickCard(p)).join("")
       : `<section class="card empty"><h3>No picks at ${S.threshold}%+ right now</h3><p class="muted">Lower the slider or check back after the next data refresh.</p></section>`;
     return `<section class="gm-hero">
         <h1 class="gm-title">GOD MODE</h1>
@@ -153,11 +178,12 @@
         <label class="gm-slider"><span>Minimum confidence <b id="gm-th">${S.threshold}%</b></span>
           <input type="range" min="60" max="90" step="1" value="${S.threshold}" id="gm-threshold"></label>
         <div class="sports gm-markets">${markets.map((m) => `<button type="button" class="chip" data-gm-market="${esc(m)}" aria-pressed="${S.market === m}">${m === "all" ? "All markets" : esc(chipName[m] || m)}</button>`).join("")}</div>
-        <p class="muted">${S.god ? `${S.god.count} picks at ${S.threshold}%+ · showing ${Math.min(picks.length, 80)}` : ""}</p>
+        <p class="muted">${S.god ? `${S.god.count} picks at ${S.threshold}%+ · showing ${Math.min(picks.length, S.godLimit)} of ${picks.length}` : ""}</p>
         ${S.ai ? `<p class="gm-trained">RDK AI · trained on <b>${Number(S.ai.total_matches || 0).toLocaleString("en-GB")}</b> matches since ${esc(S.ai.since || "2010")}</p>` : ""}
         ${pushCard()}
       </section>
       <div class="list">${body}</div>
+      ${picks.length > S.godLimit ? `<div class="pick-actions"><button type="button" class="btn secondary" id="gm-more">Load more (80)</button></div>` : ""}
       ${aiStats()}`;
   }
 
@@ -168,7 +194,8 @@
     const unseen = unseenAlerts();
     const list = S.alerts.slice(0, 2).map((a) => `<li>${esc(a.body)}</li>`).join("");
     let status;
-    if (!supported) status = standalone ? "Push isn't available on this device. New alerts show here as a badge instead." : "On iPhone, push works only from the Home Screen app (iOS 16.4+). Alerts also show here as a badge.";
+    if (S.pushNote) status = S.pushNote;
+    else if (!supported) status = standalone ? "Push isn't available on this device. New alerts show here as a badge instead." : "On iPhone, push works only from the Home Screen app (iOS 16.4+). Alerts also show here as a badge.";
     else if (Notification.permission === "granted") status = "Alerts are on for 75%+ picks and 10%+ edges.";
     else if (Notification.permission === "denied") status = "Notifications are blocked in Settings. Alerts still show here as a badge.";
     else status = "Get a notification for new 75%+ picks or 10%+ edges.";
@@ -203,20 +230,22 @@
     return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
   }
   async function subscribePush(ask) {
-    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return false;
-    if (ask && Notification.permission === "default") {
-      const res = await Notification.requestPermission();
-      if (res !== "granted") return false;
-    }
-    if (Notification.permission !== "granted") return false;
-    const key = await api("/api/push/key").catch(() => null);
-    if (!key?.enabled || !key.key) return false;
-    const reg = await navigator.serviceWorker.ready;
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key.key) });
-    // The server keeps subscriptions on a temporary disk, so send it on every open.
-    await api("/api/push/subscribe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sub.toJSON()) });
-    return true;
+    try {
+      if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return false;
+      if (ask && Notification.permission === "default") {
+        const res = await Notification.requestPermission();
+        if (res !== "granted") return false;
+      }
+      if (Notification.permission !== "granted") return false;
+      const key = await api("/api/push/key").catch(() => null);
+      if (!key?.enabled || !key.key) return false;
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key.key) });
+      // The server keeps subscriptions on a temporary disk, so send it on every open.
+      await api("/api/push/subscribe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sub.toJSON()) });
+      return true;
+    } catch { return false; }
   }
 
   // ---------------------------------------------------------------- Tools
@@ -645,7 +674,7 @@
         if (Array.isArray(data.bets)) LS.set("rdk_bets", data.bets);
         if (data.settings) LS.set("rdk_bank_settings", data.settings);
         rerender();
-      }).catch(() => alert("That file isn't an RDK BETS export."));
+      }).catch(() => toast("That file isn't an RDK BETS export."));
     }
   });
   document.addEventListener("submit", (e) => {
@@ -662,6 +691,7 @@
     const t = e.target;
     const m = t.closest("[data-gm-market]"); if (m) { S.market = m.dataset.gmMarket; rerender(); return; }
     if (t.closest("[data-gm-reload]")) { loadGod(); return; }
+    if (t.id === "gm-more") { S.godLimit += 80; rerender(); return; }
     const scan = t.closest("[data-scan]"); if (scan) { S.scanTab = scan.dataset.scan; rerender(); return; }
     const sd = t.closest("[data-sd]"); if (sd) { S.sdTab = sd.dataset.sd; rerender(); return; }
     const tool = t.closest("[data-tool]"); if (tool) { S.tool = tool.dataset.tool; LS.set("rdk_tool", S.tool); if (S.tool === "tracker") S.tracker = null; if (S.tool === "moves") S.moves = null; if (S.tool === "markets") { S.sharp = null; S.pm = null; } if (S.tool === "scan") S.scan = null; if (S.tool === "bank") autoSettle(); rerender(); return; }
@@ -677,24 +707,71 @@
     if (lb) {
       const d = JSON.parse(lb.dataset.logbet);
       const k = d.odds ? stakeFor(d.p, d.odds) : { stake: 0 };
-      const stakeStr = prompt(`Stake for "${d.desc}"${d.odds ? ` at ${d.odds}` : ""} (£)`, (k.stake > 0 ? k.stake : 1).toFixed(2));
-      if (stakeStr == null) return;
-      let odds = d.odds;
-      if (!odds) { const o = prompt("Decimal odds you took", "1.50"); if (o == null) return; odds = Number(o); }
-      const list = bets();
-      list.push({ id: Date.now(), desc: d.desc, stake: Number(stakeStr) || 0, odds: Number(odds) || 1, result: "pending", pick_id: d.id, date: new Date().toISOString().slice(0, 10) });
-      LS.set("rdk_bets", list); lb.textContent = "Logged ✓"; return;
+      const actions = lb.closest(".pick-actions");
+      if (!actions) return;
+      actions.innerHTML = `<label class="muted">Stake (£) <input id="lb-stake" type="number" min="0.01" step="0.01" value="${(k.stake > 0 ? k.stake : 1).toFixed(2)}" inputmode="decimal" aria-label="Stake"></label>
+        ${d.odds ? `<span class="muted">Odds ${num(d.odds)}</span>` : `<label class="muted">Odds <input id="lb-odds" type="number" min="1.01" step="0.01" value="1.50" inputmode="decimal" aria-label="Odds"></label>`}
+        <button type="button" class="btn small" id="lb-confirm">Confirm log</button>
+        <button type="button" class="btn secondary small" id="lb-cancel">Cancel</button>`;
+      document.querySelector("#lb-stake")?.focus();
+      document.querySelector("#lb-cancel")?.addEventListener("click", () => rerender());
+      document.querySelector("#lb-confirm")?.addEventListener("click", () => {
+        const stake = Number(document.querySelector("#lb-stake")?.value) || 0;
+        const odds = d.odds ? Number(d.odds) : (Number(document.querySelector("#lb-odds")?.value) || 1);
+        const list = bets();
+        list.push({ id: Date.now(), desc: d.desc, stake, odds, result: "pending", pick_id: d.id, date: new Date().toISOString().slice(0, 10) });
+        LS.set("rdk_bets", list);
+        toast(`Bet logged ✓ — ${d.desc}`);
+        rerender();
+      });
+      return;
     }
     const st = t.closest("[data-settle]"); if (st) { const list = bets(); const b = list.find((x) => String(x.id) === st.dataset.settle); if (b) b.result = st.dataset.res; LS.set("rdk_bets", list); rerender(); return; }
-    const del = t.closest("[data-delbet]"); if (del) { if (confirm("Delete this bet?")) { LS.set("rdk_bets", bets().filter((x) => String(x.id) !== del.dataset.delbet)); rerender(); } return; }
+    const del = t.closest("[data-delbet]");
+    if (del) {
+      const list = bets();
+      const idx = list.findIndex((x) => String(x.id) === del.dataset.delbet);
+      if (idx >= 0) {
+        const removed = list.splice(idx, 1)[0];
+        LS.set("rdk_bets", list);
+        rerender();
+        toast("Bet deleted", { label: "Undo", onClick: () => { const l = bets(); l.push(removed); LS.set("rdk_bets", l); rerender(); toast("Bet restored"); } });
+      }
+      return;
+    }
     if (t.id === "bk-export") {
+      const file = `rdk-bets-bankroll-${new Date().toISOString().slice(0, 10)}.json`;
       const blob = new Blob([JSON.stringify({ app: "RDK BETS", exported: new Date().toISOString(), settings: settings(), bets: bets() }, null, 2)], { type: "application/json" });
-      const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `rdk-bets-bankroll-${new Date().toISOString().slice(0, 10)}.json`; a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 2000); return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a"); a.href = url; a.download = file; a.click();
+      toast(`Bankroll exported — check your downloads (${file})`);
+      const card = t.closest(".card");
+      if (card && !card.querySelector("#bk-export-fallback")) {
+        const p = document.createElement("p");
+        p.className = "muted";
+        p.innerHTML = `Download didn't start? <a id="bk-export-fallback" href="${url}" download="${file}">Tap here</a>`;
+        card.appendChild(p);
+      }
+      setTimeout(() => URL.revokeObjectURL(url), 60000); return;
     }
     const sim = t.closest("[data-open-sim]");
     if (sim) { const d = JSON.parse(sim.dataset.openSim); window.RDKApp && window.RDKApp.openFixture(d.sport, d.fixture_id); return; }
-    if (t.id === "push-on") { subscribePush(true).then((ok) => { if (!ok) alert("Alerts couldn't be turned on here. On iPhone, open RDK BETS from the Home Screen icon (iOS 16.4+). You'll still see a badge in the app."); rerender(); }); return; }
+    if (t.id === "push-on") {
+      const pushFail = "Alerts couldn't be turned on here. On iPhone, open RDK BETS from the Home Screen icon (iOS 16.4+). You'll still see a badge in the app.";
+      subscribePush(true).then((ok) => {
+        if (ok) {
+          S.pushNote = null;
+          const btn = document.querySelector("#push-on");
+          if (btn) btn.textContent = "Alerts on ✓";
+          toast("Alerts on — you'll get 75%+ picks and 10%+ edges");
+        } else {
+          S.pushNote = pushFail;
+          toast(pushFail);
+        }
+        rerender();
+      }).catch(() => { S.pushNote = pushFail; toast(pushFail); rerender(); });
+      return;
+    }
     if (t.id === "chat-clear") { S.chat = []; LS.set("rdk_chat", []); rerender(); return; }
     if (t.id === "mic") { if ("speechSynthesis" in window) speechSynthesis.cancel(); listen(false); return; }
     if (t.id === "call") {
