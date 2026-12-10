@@ -24,7 +24,30 @@ def scoreboard(sport: str, league: str, day: str | None = None, *, max_age_hours
     except Exception as exc:
         log.info("scoreboard %s/%s %s failed: %s", sport, league, day or "", exc)
         return None
-    return payload if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    # Competition check (10 Dec 2026, Benfica v OFI Crete): ESPN really does
+    # return that pairing under uefa.europa, and UEFA's own Matchday 6 list
+    # confirms it — a Portuguese club CAN meet a Greek club in the Europa
+    # League league phase, so nationality is never a reason to drop a
+    # fixture. What must never happen is a board for one competition being
+    # labelled as another: until now nothing checked that the payload ESPN
+    # returned was actually the league that was asked for, so a wrong-league
+    # payload (stale/mis-keyed cache, ESPN-side mix-up) would have been
+    # listed under the wrong competition with no warning. Drop it instead
+    # and let the caller treat the league as unavailable, as it already
+    # does for a failed fetch. Only enforced when the payload names a
+    # league; payloads without league metadata keep working as before.
+    leagues = payload.get("leagues") or []
+    if leagues and isinstance(leagues[0], dict):
+        returned = (leagues[0].get("slug") or "").strip()
+        if returned and returned != league:
+            log.warning(
+                "scoreboard %s/%s returned league %s — dropping payload, not labelling it %s",
+                sport, league, returned, league,
+            )
+            return None
+    return payload
 
 
 def calendar_days(payload: dict | None, start: date, end: date) -> list[str]:

@@ -254,7 +254,8 @@ def backup_source_status(primary_ok, backup_scores: bool = False) -> dict:
 
 
 # ------------------------------------------------------------------ closing line value
-def record_clv(fixture_id, market, selection, model_price, closing_price) -> dict:
+def record_clv(fixture_id, market, selection, model_price, closing_price,
+               league: str | None = None) -> dict:
     """Record one closing-line check: the model's price against the price
     at close. Beat the close when the model price is better (higher) than
     the closing price — the Billy Walters test. Rows are capped at 1000
@@ -272,6 +273,7 @@ def record_clv(fixture_id, market, selection, model_price, closing_price) -> dic
         row = {"fixture_id": str(fixture_id), "market": str(market),
                "selection": str(selection), "model_price": model,
                "closing_price": close, "beat_close": beat,
+               "league": str(league) if league else None,
                "clv_pct": round(100.0 * (model / close - 1.0), 2)}
         state = _read(CLV_FILE, {"rows": []})
         rows = list((state or {}).get("rows") or [])
@@ -281,6 +283,16 @@ def record_clv(fixture_id, market, selection, model_price, closing_price) -> dic
         return {"recorded": True, "row": row, "rows": len(rows)}
     except Exception:  # noqa: BLE001 - CLV recording never breaks a caller
         return {"recorded": False, "reason": "could not store the CLV row"}
+
+
+def clv_rows() -> list[dict]:
+    """All recorded closing-line rows (for the money layer's per-league
+    breakdown). Empty list until a pick is recorded. Never raises."""
+    try:
+        rows = list((_read(CLV_FILE, {"rows": []}) or {}).get("rows") or [])
+    except Exception:  # noqa: BLE001
+        return []
+    return [r for r in rows if isinstance(r, dict)]
 
 
 def clv_summary() -> dict:

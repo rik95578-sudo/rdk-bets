@@ -1,9 +1,12 @@
-const CACHE = "rdk-bets-shell-v7";
+// __ASSET_V__ is replaced at serve time (app/main.py) with the content-hash
+// version from app/web.py. Never hard-code a version here: a stale cache
+// name is exactly how the Dec 2026 button fixes never reached the live app.
+const CACHE = "rdk-bets-shell-v__ASSET_V__";
 const SHELL = [
   "/offline.html",
-  "/static/css/app.css?v=7",
-  "/static/js/app.js?v=7",
-  "/static/js/pro.js?v=7",
+  "/static/css/app.css?v=__ASSET_V__",
+  "/static/js/app.js?v=__ASSET_V__",
+  "/static/js/pro.js?v=__ASSET_V__",
   "/static/fonts/inter-latin-400-normal.woff2",
   "/static/fonts/inter-latin-600-normal.woff2",
   "/static/fonts/inter-latin-700-normal.woff2",
@@ -52,6 +55,24 @@ self.addEventListener("fetch", (event) => {
         return (await caches.match("/shell")) || (await caches.match("/offline.html")) || Response.error();
       }
     })());
+    return;
+  }
+  // Versioned JS/CSS are network-first: the ?v= hash changes whenever the
+  // file changes, and a fresh fetch must win over any cached copy, so a
+  // fix can never again sit in the cache while the live app serves the old
+  // file. The cache is only the offline fallback for these files.
+  // Fonts/icons/images are immutable by URL and stay cache-first.
+  const isVersionedCode = url.pathname.startsWith("/static/js/") || url.pathname.startsWith("/static/css/");
+  if (isVersionedCode) {
+    event.respondWith(
+      fetch(event.request).then((response) => {
+        if (response.ok) {
+          const copy = response.clone();
+          caches.open(CACHE).then((cache) => cache.put(event.request, copy));
+        }
+        return response;
+      }).catch(() => caches.match(event.request))
+    );
     return;
   }
   event.respondWith(

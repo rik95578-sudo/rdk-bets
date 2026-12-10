@@ -1542,3 +1542,249 @@ server-side), `app/static/js/pro.js` (25s timeout, context, follow-up chips,
 (`.followups` only, existing variables), `RDK_IMPROVEMENTS.md` (this §16).
 NOT pushed, NOT deployed — the parent agent decides the push/deploy.
 No colours changed anywhere. Ricardo's BETS was not touched.
+
+---
+
+## 17. Benfica v OFI Crete — Europa League fixture investigation (10 Dec 2026 — uncommitted, not pushed)
+
+### 17.1 The reported fixture is real; the missing check was the competition label
+
+**Report:** the app lists "Benfica v OFI Crete, Thu 10 Dec 2026 20:00" as a
+Europa League fixture, which was said to be impossible (OFI are Greek, so
+they would not meet Benfica in the Europa League).
+
+**Finding — the fixture is genuine, and was NOT dropped.** Checked live
+10 Dec 2026:
+
+- ESPN's `uefa.europa` scoreboard returns it as a real event: id
+  `401915491`, `2026-12-10T20:00Z`, home Benfica (team 1929), away OFI
+  Crete (team 1010), state `pre` — not a join, not a swap, not a wrong
+  slug (`uefa.europa` → UEL in `app/sports/football.py: EUROPE`).
+- UEFA's own 2026/27 Europa League league-phase Matchday 6 list includes
+  "Benfica vs OFI Crete", as do Sportradar, The Stats Zone and TNT
+  Sports. Benfica are 5th and OFI 21st in the league-phase table.
+  Nationality is not a constraint in a league phase — any two UEFA clubs
+  can meet — so a Greek club playing a Portuguese club proves nothing.
+- RDK's own loader, run live, builds exactly the 36 fixtures UEFA lists
+  for the day (18 Europa League, 18 Conference League, 0 Champions
+  League) with this fixture as `fb_UEL_2026-12-10_benfica_ofi-crete`.
+- God Mode / chat cannot re-pair it either: picks carry the fixture's
+  own home/away (`app/godmode.py: _football_candidates`, `_base`), and a
+  fixture whose prediction raises is skipped, never joined to another
+  fixture. Dropping this fixture would have deleted a real game and
+  broken the "every game, no missing games" rule.
+
+**The real bug, found while tracing it:** nothing ever checked that the
+payload ESPN returned was actually the league that was asked for.
+`app/data/espn.py: scoreboard()` labelled whatever came back with the
+requested slug's competition. Proved with the old code: one
+Champions-League payload was loaded as **three** fixtures — the same
+Benfica v OFI event as UCL, UEL and UECL. A wrong-league payload
+(stale/mis-keyed cache, ESPN-side mix-up) would have been listed under
+the wrong competition with no warning — exactly the symptom reported.
+
+**Fix (`app/data/espn.py`, `scoreboard()` only):** when the payload
+names a league (`leagues[0].slug`) and it differs from the requested
+league, log a warning and return `None`, so the caller treats that
+league as unavailable exactly as it does for a failed fetch. Payloads
+with no league metadata keep working as before. No fixture was dropped
+or corrected; no colours, keys, or other behaviour changed.
+
+**Tests (`tests/test_europe_fixture_validation.py`, new, 5 tests):**
+wrong-league payload dropped; matching-league payload kept; payload
+with no league metadata kept; the real Benfica v OFI event loads as one
+Europa League fixture (`fb_UEL_…_benfica_ofi-crete`, 20:00Z); a
+Champions-League payload never loads as Europa/Conference League. On
+the old code 3 of the 5 fail (the wrong-league payload sails through
+and triples into UCL+UEL+UECL); on the new code all 5 pass.
+
+**Verification:** full suite in `/tmp/rdk-venv` —
+**501 passed, 0 failures** (455 at the §16 baseline + 5 new here; the
+rest are tests added by concurrent batches in the same clone).
+Secret scan of the changed files: clean (no key/token/password values).
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+Ricardo's BETS was not touched.
+
+**Not verified / honest limits:** whether the fixture is priced on the
+live Render app — OFI Crete has no ClubElo rating (`ClubElo.match`
+returns `None`) and its domestic league (Greece, G1) is not in
+`ESPN_LEAGUES`, so on Render (where football-data.co.uk is unreachable
+and football-data.org covers only 8 leagues) the fixture may list but
+return a 422 on prediction; that is a separate coverage gap, not a
+wrong fixture, and was not changed here. Live-browser check after
+deploy: the fixture must still be listed under Europa League at 20:00.
+
+### 17.2 Why the first button fixes never reached the live app (root cause)
+
+**Report:** live re-check 10 Dec 2026 00:37–00:41 GMT on commit `05fac2e` found 1 of 8 buttons working, 7 still broken, although every fix existed in the source files and all 455 tests passed.
+
+**Finding — blunt: the fixes were real, but the browser never received them.** The first batch's tests asserted on the *source text* of the shipped files ("the exact strings the browser executes" — `tests/test_button_audit_app.py` header says so). Source-text assertions pass even when the browser executes an older copy. What the browser actually received:
+
+- `app/web.py` had `ASSET_V = "7"` — a hand-bumped constant, never bumped across any fix batch. The HTML shell referenced `app.js?v=7`, `pro.js?v=7`, `app.css?v=7`.
+- `app/static/sw.js` had `CACHE = "rdk-bets-shell-v7"` and a SHELL list with the same `?v=7` URLs, and its fetch handler is **cache-first** for static files (`caches.match(...)` first, network only on a miss). `sw.js` itself is served `no-cache`, but its bytes never changed, so no new worker ever installed, `skipWaiting` never ran, and the old cache was never deleted.
+- Net effect: any browser that had ever opened the app kept executing the pre-fix JS forever. This matches the audit exactly: the one working fix (#1, Kairat) was **server-side** (422 in `football.py`); all 7 broken ones were **client-side** (JS/CSS).
+
+**Fix (cache-busting that cannot be forgotten):**
+- `app/web.py`: `ASSET_V` is now a content hash (`asset_version()`, sha1 of `app.js` + `pro.js` + `app.css`, 12 hex chars). Any change to a shipped static file produces a new `?v=…` URL automatically — no human bump to forget. Current value changes with every edit (e.g. `7adbfd439945` at the time of writing).
+- `app/main.py` `/sw.js` route: the worker is now **templated**, not served raw — `__ASSET_V__` in `app/static/sw.js` is replaced with the same hash, so the cache name and SHELL URLs always match the HTML shell. The token must never appear in a live response (tested).
+- `app/static/sw.js` fetch handler: **network-first for versioned JS/CSS** (fetch, cache a copy, fall back to cache only offline). Fonts/icons/images stay cache-first (immutable by URL).
+
+### 17.3 A second, real bug in the current code: disclosure clicks fired the sport branch
+
+Independent of the cache, the `app.js` click handler had a live bug that would have broken disclosures even with fresh JS:
+
+- The handler checked `event.target.closest("[data-sport]")` **before** the details guard. The detail's `.pro-extra` div (filled by `pro.js` hydrate) carries `data-sport` and `data-fixture` attributes, so clicking a `<summary>` inside the detail fired the **sport branch**: `state.sport` set, `state.competition` reset to `"E0"` (Premier League), `state.prediction = null`, re-render — detail closed, competition reset. Exactly the audited symptom. The old details guard, placed after the sport branch, could never run for those clicks.
+- **Fix (`app/static/js/app.js`):** the `details, summary` guard now runs **first**; then a detail-scope guard — clicks inside `.detail` / `.pro-extra` may only trigger Back (`closest("#back")`) or the matrix toggle, and never fall through to the sport/tab/fixture branches. The dead later `#back` / `#matrix-toggle` blocks were removed.
+
+### 17.4 A third bug, found by the DOM harness: Back was undone by a late fetch
+
+`openFixture()` applied its awaited `/api/predict` response unconditionally: Back worked synchronously, but ~400ms later the in-flight fetch landed and re-opened the detail (desktop) or silently resurrected the prediction (narrow). **Fix (`app/static/js/app.js`):** an `openFixtureId` marker, set on open and cleared on Back, sport switch, tab switch and Predict submit; a late response (or error) for a superseded fixture is dropped, including in `finally`. Same shape as `loadFixtures()`' existing `if (path === fixturesPath())` guard.
+
+### 17.5 Verification
+
+- **DOM harness (`tests/dom-harness/harness.js`, jsdom 31, driven by `tests/test_dom_harness.py`):** loads the **real** `app.js`/`pro.js` from disk into the real shell from `app/web.py`, drives real click/change/submit events. All 8 checks **PASS** on the current files: disclosure click leaves detail open + competition at UEL; Back closes the detail in narrow and desktop **and stays closed** after the in-flight fetch lands; dropdown selects Europa League and survives re-render; Log bet inline form + Confirm logs the bet; Delete bet removes the row; Export JSON toast + fallback link; alerts report inline on both success and failure paths; follow-up chips render under a chat reply. The original hypothesis (sport branch firing before the details guard) is **refuted for the current files** — the guard now precedes it; it was true of the files the live audit actually received (stale v7 JS).
+- **New tests (`tests/test_button_audit_live.py`, 9 tests):** assert on what is **served**, not just on source text — `ASSET_V` is the content hash; the home shell references `?v={ASSET_V}` for all three files; `/sw.js` is templated with the same version and no unreplaced token; the worker is network-first for versioned JS/CSS; the disclosure guard precedes the sport branch and the detail guard precedes the fixture branch; served `app.js`/`pro.js` contain the fixed handlers and no `prompt(`/`confirm(`. Two old tests in `tests/test_button_audit_app.py` were updated to the restructured handler (same assertions, new shape — the code was not weakened).
+- **Serve-and-verify (local uvicorn, `SKIP_DATA_LOAD=1`):** `GET /` serves `app.css/app.js/pro.js?v=46f7ba729a55` (hash at that moment); `GET /sw.js` serves `CACHE = "rdk-bets-shell-v46f7ba729a55"` with matching SHELL URLs and the network-first branch; served `app.js` contains the details guard, the detail-scope guard and `#back`; served `pro.js` contains `toast(`, the inline stake form (`lb-confirm`), the export fallback and `data-followup`. `/healthz` 200.
+- **Full suite: 504 passed, 0 failures** (in `/tmp/rdk-venv`; counts moved during this batch because parallel batches landed in the same clone — 464 at the §16 baseline, +9 here, +5 §17.1, +3 DOM harness, +23 from the concurrent §18 money batch). `node --check` passes on `app.js`, `pro.js`, `sw.js`. Secret scan clean.
+- **Files changed in this batch (uncommitted, not pushed):** new `tests/test_button_audit_live.py`, `tests/dom-harness/harness.js`, `tests/dom-harness/README.md`, `tests/dom-harness/results.json`, `tests/test_dom_harness.py` (plus `tests/dom-harness/node_modules/`, gitignored); changed `app/web.py` (hash-derived `ASSET_V`), `app/static/sw.js` (version token + network-first for code), `app/main.py` (templated `/sw.js`), `app/static/js/app.js` (handler reorder + detail guard + `openFixtureId` staleness guard), `tests/test_button_audit_app.py` (2 tests updated to the new handler shape). §17.1 files from the parallel subagent: changed `app/data/espn.py`, new `tests/test_europe_fixture_validation.py`. NOT pushed, NOT deployed — the parent agent decides the push/deploy. No colours changed anywhere. Ricardo's BETS was not touched.
+
+**Still needs a live-browser check after deploy (do not claim done until then):** all 8 buttons in a real browser with a fresh profile (to prove the new worker installs and the old v7 cache is dropped), the follow-up chips under a real RDK AI reply, and the Benfica v OFI Crete fixture still listed under Europa League at 20:00. Note for the deploy: the first load after this push **must** be checked in a browser that previously held the v7 cache — that is the exact case that failed before.
+
+## 18. Money-making upgrades for God Mode and Predict (10 Dec 2026 — uncommitted, not pushed)
+
+Paper only throughout: no real bets are placed, no bet-site connection,
+no real money. All eight were built as `app/money.py`, a thin wiring
+layer over pieces that already existed — ZEUS Quarter-Kelly, God Mode 2
+vetting / live re-scan, closing-line recording, the £1,000 paper
+bankroll, and the Safe Acca rules. Nothing here invents an edge: a pick
+with no real book price gets no edge, no Kelly stake and no value claim.
+
+### 18.1 What landed
+
+1. **God Mode Value filter** (`money.value_picks`, `GET /api/money/value`) —
+   only picks whose model price is at least 10% better than the book's
+   (the Billy Walters / ZEUS rule). Picks with no real book price are
+   excluded with the reason named. Each kept pick shows edge %,
+   Kelly units and Kelly £.
+2. **Closing-line tracking** (`money.record_closing` / `money.clv_report`,
+   `GET/POST /api/money/clv`) — builds on `app.context_learn.record_clv`
+   (which gained an optional `league` field and a `clv_rows()` accessor,
+   backwards compatible). Shows beat-close % and average CLV % overall,
+   per market and per league. Empty until picks are recorded — an empty
+   record claims nothing.
+3. **Kelly stakes, properly** (`money.kelly_stake`, `money.kelly_for_pick`) —
+   Quarter-Kelly in units (ZEUS cap 2.5u; effective ceiling 0.25 units
+   on a fraction) and paper £ (1 unit = £10), shown on God Mode and
+   Predict picks. 0 units / £0 with no edge or no price, with the reason
+   named. Stakes go through the existing £1,000 paper bankroll with its
+   20% daily stop-loss.
+4. **God Mode X — money tier** (`money.godmode_x_money`, `GET /api/money/x`) —
+   only picks passing ALL six checks: value edge ≥10% against a real
+   book price, confidence ≥70%, form agrees, lineups known, sharp money
+   agrees, Teacher approved (via `godmode2.vet_picks`, so trap-flagged
+   and Teacher-paused picks are dropped first). Max 2 picks a day; an
+   honest "no X today" with near misses naming the check each one
+   failed. Note: this is a stricter, money-specific tier than the
+   existing `godmode2.godmode_x` (which uses the 3.5% edge bar and a
+   locked-before-kick-off check); both are kept, neither replaces the
+   other. In practice X will usually be empty — lineups and sharp money
+   are unknown for most games in the free feeds — and that empty state
+   is the system working, not a gap to fill.
+5. **Acca builder from God Mode** (`money.build_acca`, `POST /api/money/acca`;
+   `money.safe_acca_from_candidates`, `GET /api/money/acca/safe`) — user
+   picks legs, the builder shows true combined chance (product of leg
+   probabilities), fair odds, combined bookmaker odds where every leg
+   has a real price, and EV. Warnings fire when the combined chance is
+   under 5%, when a leg is under 70%, when there are more than 2 legs,
+   and when a BTTS leg is added — with the maths stated (BTTS ~54% a
+   leg, so an 8-leg all-BTTS acca is ~0.7% to land). "Safe acca" is only
+   returned when the `app.safe_acca` rules hold exactly (2 legs, proved
+   markets Over 1.5 / Double Chance, 70%+). A leg without a probability
+   is refused, never guessed.
+6. **Predict "best bet on this game"** (`money.best_bet`,
+   `GET /api/predict/{sport}/{fixture}/best-bet`) — compares every
+   market on the fixture (1X2, Over/Under, BTTS, Double Chance, Asian
+   handicap) and names the single best-edge market with edge, fair
+   odds, Kelly units and Kelly £. Book prices come from the God Mode
+   candidates for the same fixture — never invented. With no book
+   prices at all the answer is "no value — no book prices for this
+   game" (highest-probability selection shown for reference only);
+   with a best edge under the 3.5% bar the answer is "no value on
+   this game".
+7. **Live in-play value** (`money.inplay_value`, `POST /api/money/inplay`) —
+   on a goal event it re-prices through `godmode2.live_rescan` and
+   flags each affected pick "now value" (edge crossed the 10% bar),
+   "still value", "no longer value" (edge fell under 3.5%), or
+   "re-priced — no value", labelled with the goal and clock that moved
+   it. Red cards and injuries are recorded and labelled "not in this
+   feed" — the ESPN scoreboard does not carry them, so no re-price is
+   ever invented for them. Finished games are not re-priced.
+8. **Paper profit tracker, per pick** (`money.paper_profit`,
+   `money.record_paper_pick` / `money.settle_paper_pick`,
+   `GET /api/money/paper`, `POST /api/money/paper/record`,
+   `POST /api/money/paper/settle`) — every God Mode / Predict pick
+   tracked as if bet with its Kelly stake on the £1,000 paper bankroll.
+   Week-by-week P&L, ROI, win rate, profit by market, and the losses
+   listed (latest 50) — losses visible, not hidden. Empty until a
+   paper bet settles.
+
+Entry point: `GET /api/money` returns the value picks, X tier, CLV
+report and paper bankroll in one summary. All routes are API data
+only — no frontend JS was rewritten in this batch, so no new button or
+chip is claimed to exist in the phone UI until it renders there.
+
+### 18.2 Verification
+
+- Full suite: **501 passed, 0 failures** (464 before this batch + 32
+  new in `tests/test_money.py` + 5 from the parallel §17 batch that
+  landed in the tree during this build). New tests pin: value filter
+  keeps only ≥10% edge and excludes no-price picks with the reason
+  named; Kelly units/£ and the 0.25-unit quarter-Kelly ceiling; CLV
+  record/summary by market and league plus the empty state; X passes
+  all six checks, fails each one with the reason named, caps at 2,
+  and drops Teacher-paused models; acca combined probability/fair
+  odds/book product/EV, the 8-leg BTTS ~0.7% warning, no-book-means-
+  no-EV, and refusal of a leg with no probability; best bet picks the
+  max-edge market, is honest with no book prices, and says no value
+  under the 3.5% bar; in-play goal flags "now value" / "no longer
+  value", red cards and injuries labelled not in feed, finished games
+  not re-priced; paper profit week-by-week with losses visible, empty
+  state, no-edge refusal, and a settled pick moving the balance by
+  exactly its profit. Three test expectations were corrected during
+  the run after checking the real code (quarter-Kelly ceiling is 0.25
+  units, not 2.5; a sharp gap of 30 points is trap-flagged by vetting
+  before X checks, so the X test uses an 8-point gap; a 1-0 goal at
+  23' only moves an away pick from 75% to 68%, so the "no longer
+  value" test uses 2-0 at 23' on a 60% pick) — the code was not
+  weakened.
+- Boot smoke test (`SKIP_DATA_LOAD=1`): `/healthz`, `/api/status`,
+  `/api/money`, `/api/money/value`, `/api/money/clv`, `/api/money/x`,
+  `/api/money/acca/safe`, `/api/money/paper`, `POST /api/money/acca`,
+  `POST /api/money/inplay` (red card) — all 200.
+- Secret scan of the changed files: clean (no key/token/password values).
+
+### 18.3 Files changed in this push (uncommitted, not pushed)
+
+New: `app/money.py`, `tests/test_money.py`.
+Changed: `app/main.py` (money import + 12 routes: `/api/money`,
+`/api/money/value`, `/api/money/clv` GET/POST, `/api/money/x`,
+`/api/money/acca/safe`, `/api/money/acca` POST,
+`/api/predict/{sport}/{fixture}/best-bet`, `/api/money/inplay`,
+`/api/money/paper` GET, `/api/money/paper/record`,
+`/api/money/paper/settle`), `app/context_learn.py` (optional
+`league` on `record_clv`, new `clv_rows()` accessor),
+`RDK_IMPROVEMENTS.md` (this §18).
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+No colours changed anywhere. Ricardo's BETS was not touched.
+
+**Not landed / honest limits:** no frontend buttons were added or
+rewired in this batch — the money tools are API data until the phone
+UI renders them, and no UI element is claimed to exist. Book prices
+are "–" on most Value/Scanners cards in the live app (Odds API
+credits show "–"), so the Value filter, best-bet edge and Kelly
+stakes will usually answer "no book price — no value can be proved"
+until a real price feed carries a price for that game; that is the
+feed gap, not a model gap. God Mode X will usually be empty for the
+same reason (lineups and sharp money unknown for most games). The
+paper bankroll starts at £1,000 with 0 settled paper bets — its
+record only grows from picks recorded from today.

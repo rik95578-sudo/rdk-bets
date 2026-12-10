@@ -519,26 +519,39 @@ async function loadFixtures(silent = false) {
   }
 }
 
+// The fixture whose prediction is currently being loaded. A late
+// /api/predict response must not resurrect a detail the user already
+// closed with Back, or left by switching sport/tab or opening another
+// fixture: without this guard the detail popped back open ~400ms after
+// Back was pressed (found by the DOM harness, Dec 2026).
+let openFixtureId = null;
+
 async function openFixture(id) {
+  openFixtureId = id;
   state.detailOnly = window.innerWidth < 960;
   const path = `/api/predict/${state.sport}/${encodeURIComponent(id)}`;
   const saved = LSC.get(path);
   if (saved) { state.prediction = saved; state.loading = false; render(); } else { state.loading = true; render(); }
   try {
-    state.prediction = await api(`/api/predict/${state.sport}/${encodeURIComponent(id)}`);
+    const prediction = await api(`/api/predict/${state.sport}/${encodeURIComponent(id)}`);
+    if (openFixtureId !== id) return; // superseded: Back, sport/tab switch, or another fixture
+    state.prediction = prediction;
     state.error = null;
     state.fullMatrix = false;
   } catch (error) {
+    if (openFixtureId !== id) return; // superseded: must not clear a newer prediction
     state.error = error.message;
     state.prediction = null;
     state.detailOnly = false;
   } finally {
+    if (openFixtureId !== id) return;
     state.loading = false;
     render();
   }
 }
 
 async function submitPredict(form) {
+  openFixtureId = null;
   const data = new FormData(form);
   state.predictHome = data.get("home") || "";
   state.predictAway = data.get("away") || "";
@@ -569,8 +582,38 @@ async function submitPredict(form) {
 }
 
 document.body.addEventListener("click", (event) => {
+  // Native disclosure toggle only. Clicks inside a <details>/<summary>
+  // must not re-open a fixture, switch sport, or reset the competition.
+  // This guard MUST run first: the detail's .pro-extra carries
+  // data-sport and data-fixture attributes (pro.js hydrate needs them to
+  // match extras), so before this fix a disclosure click fell into the
+  // sport branch below, cleared the prediction, reset the competition to
+  // Premier League ("E0") and re-rendered the list — the live Dec 2026
+  // failure, even though a details guard existed further down the handler.
+  if (event.target.closest("details, summary")) return;
+  // Inside the open detail, only Back and the matrix toggle act here.
+  // Nothing inside the detail may fall through to the sport/tab/fixture
+  // branches below.
+  if (event.target.closest(".detail, .pro-extra")) {
+    if (event.target.closest("#back")) {
+      // Invalidate any in-flight fixture fetch: its late response must
+      // not resurrect this detail (see openFixture staleness guard).
+      openFixtureId = null;
+      state.detailOnly = false;
+      state.prediction = null;
+      render();
+      return;
+    }
+    if (event.target.id === "matrix-toggle") {
+      state.fullMatrix = !state.fullMatrix;
+      render();
+      return;
+    }
+    return;
+  }
   const sport = event.target.closest("[data-sport]");
   if (sport) {
+    openFixtureId = null;
     state.sport = sport.dataset.sport;
     const current = state.sports.find((item) => item.id === state.sport);
     state.competition = state.sport === "football" ? "E0" : (current?.competitions?.[0]?.id || null);
@@ -583,6 +626,7 @@ document.body.addEventListener("click", (event) => {
   }
   const tab = event.target.closest("[data-tab]");
   if (tab) {
+    openFixtureId = null;
     state.tab = tab.dataset.tab;
     state.detailOnly = false;
     if (state.tab !== "fixtures") state.prediction = state.tab === "predict" ? state.prediction : null;
@@ -590,29 +634,14 @@ document.body.addEventListener("click", (event) => {
     if (state.tab === "fixtures" && !state.fixtures.length) loadFixtures();
     return;
   }
-  // Clicks inside a disclosure (<details>/<summary>) must not re-open a fixture:
-  // the detail's own .pro-extra carries data-fixture, and re-opening it would
-  // re-render (and, on an unpriceable fixture, exit back to the list).
-  if (event.target.closest("details, summary")) return;
   const fixture = event.target.closest("[data-fixture]");
   if (fixture) {
-    if (fixture.closest(".detail, .pro-extra")) return;
     openFixture(fixture.dataset.fixture);
-    return;
-  }
-  if (event.target.id === "back") {
-    state.detailOnly = false;
-    state.prediction = null;
-    render();
     return;
   }
   if (event.target.id === "retry") loadFixtures();
   if (event.target.dataset.go === "predict") {
     state.tab = "predict";
-    render();
-  }
-  if (event.target.id === "matrix-toggle") {
-    state.fullMatrix = !state.fullMatrix;
     render();
   }
   const fill = event.target.closest("[data-fill]");

@@ -27,7 +27,7 @@ from app.godmode import football_factors, candidates, god_mode, log_picks, match
 from app.hub import Hub
 from app.rdk_ai.runtime import RDK
 from app.schema import FixtureOut, Health, Prediction, SportInfo
-from app.web import render_index
+from app.web import ASSET_V, render_index
 
 log = logging.getLogger("rdk")
 STATIC = Path(__file__).resolve().parent / "static"
@@ -268,7 +268,12 @@ def create_app(
 
     @app.get("/sw.js", include_in_schema=False)
     def service_worker():
-        return FileResponse(STATIC / "sw.js", media_type="application/javascript", headers={"Cache-Control": "no-cache"})
+        # The worker is templated, not served raw: its cache name and SHELL
+        # URLs carry the same content-hash version as the HTML shell, so a
+        # new static build installs a new worker and drops the old cache.
+        # The __ASSET_V__ token must never appear in a live response.
+        body = (STATIC / "sw.js").read_text(encoding="utf-8").replace("__ASSET_V__", ASSET_V)
+        return Response(content=body, media_type="application/javascript", headers={"Cache-Control": "no-cache"})
 
     @app.get("/robots.txt", include_in_schema=False)
     def robots() -> PlainTextResponse:
@@ -904,7 +909,7 @@ def create_app(
     # Goal accuracy, God Mode 2, AI + AI Analysis, Engines, Analysis,
     # Personal and AppNav. All modules are pure backend data functions;
     # no colours, themes or UI styling are touched anywhere here.
-    from app import ai_assistant, analysis, appnav, engines, goal_accuracy, godmode2, personal
+    from app import ai_assistant, analysis, appnav, engines, goal_accuracy, godmode2, money, personal
 
     async def _body(request: Request) -> dict:
         try:
@@ -1041,6 +1046,84 @@ def create_app(
     async def godmode2_alerts_route(request: Request) -> dict:
         body = await _body(request)
         return godmode2.silent_alerts(body.get("picks") or [])
+
+    # --- Money layer (§18): God Mode / Predict value, Kelly, X, acca,
+    # best bet, in-play value, paper profit. Paper only — no real bets,
+    # no bet-site connection. API data only; no frontend JS is rewritten
+    # here, so no UI element is claimed to exist until it renders.
+    @app.get("/api/money")
+    def money_summary_route() -> dict:
+        return money.money_summary(candidates(hub, wait=False))
+
+    @app.get("/api/money/value")
+    def money_value_route(min_edge: float = Query(0.10, ge=0.0, le=1.0)) -> dict:
+        return money.value_picks(candidates(hub, wait=False), min_edge=min_edge)
+
+    @app.get("/api/money/clv")
+    def money_clv_route() -> dict:
+        return money.clv_report()
+
+    @app.post("/api/money/clv")
+    async def money_clv_post_route(request: Request) -> dict:
+        body = await _body(request)
+        return money.record_closing(body.get("fixture_id"), body.get("market"),
+                                    body.get("selection"), body.get("model_price"),
+                                    body.get("closing_price"), league=body.get("league"))
+
+    @app.get("/api/money/x")
+    def money_x_route() -> dict:
+        return money.godmode_x_money(candidates(hub, wait=False))
+
+    @app.get("/api/money/acca/safe")
+    def money_acca_safe_route() -> dict:
+        return money.safe_acca_from_candidates(candidates(hub, wait=False))
+
+    @app.post("/api/money/acca")
+    async def money_acca_route(request: Request) -> dict:
+        body = await _body(request)
+        return money.build_acca(body.get("picks") or [])
+
+    @app.get("/api/predict/{sport_id}/{fixture_id}/best-bet")
+    def best_bet_route(sport_id: str, fixture_id: str) -> dict:
+        pred = _predict(hub, sport_id, fixture_id=fixture_id)
+        # Real book prices for this fixture, from the God Mode candidates
+        # for the same fixture — never invented.
+        book: dict = {}
+        for cand in candidates(hub, wait=False):
+            if str(cand.get("fixture_id")) != str(fixture_id):
+                continue
+            price = cand.get("best_odds") or cand.get("book_odds")
+            if not price:
+                continue
+            key = str(cand.get("key") or "")
+            label = str(cand.get("selection") or "")
+            book.setdefault(key, price)
+            book.setdefault(label, price)
+            book.setdefault(f"{cand.get('market')}:{label}", price)
+        return money.best_bet(pred, book=book)
+
+    @app.post("/api/money/inplay")
+    async def money_inplay_route(request: Request) -> dict:
+        body = await _body(request)
+        picks = body.get("picks") or candidates(hub, wait=False)
+        return money.inplay_value(body.get("event") or {}, picks)
+
+    @app.get("/api/money/paper")
+    def money_paper_route() -> dict:
+        return money.paper_profit()
+
+    @app.post("/api/money/paper/record")
+    async def money_paper_record_route(request: Request) -> dict:
+        body = await _body(request)
+        return money.record_paper_pick(body.get("fixture_id"), body.get("selection"),
+                                       body.get("prob"), body.get("odds"),
+                                       market=body.get("market"))
+
+    @app.post("/api/money/paper/settle")
+    async def money_paper_settle_route(request: Request) -> dict:
+        body = await _body(request)
+        return money.settle_paper_pick(body.get("fixture_id"), bool(body.get("won")),
+                                       selection=body.get("selection"))
 
     # --- AI + AI Analysis (§12 B/C)
     @app.post("/api/ai/voice-answer")

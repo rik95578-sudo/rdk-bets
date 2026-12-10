@@ -118,12 +118,14 @@ def test_api_retries_503_only_on_the_loading_signal_and_caps_at_ten():
 def test_click_handler_ignores_details_summary_and_detail_fixtures():
     js = _js()
     assert 'event.target.closest("details, summary")' in js
-    assert 'fixture.closest(".detail, .pro-extra")' in js
-    # The guard sits before the fixture branch so a disclosure click never
-    # reaches openFixture.
+    assert 'closest(".detail, .pro-extra")' in js
+    # The guards sit before the sport/tab/fixture branches: the detail's
+    # .pro-extra carries data-sport/data-fixture, so a disclosure click
+    # would otherwise fire the sport branch first (live Dec 2026 failure).
     handler = js[js.index('document.body.addEventListener("click"'):]
-    assert handler.index('closest("details, summary")') < handler.index("openFixture(fixture.dataset.fixture)")
-    # "Show full matrix" still works: its handler is untouched.
+    assert handler.index('closest("details, summary")') < handler.index('closest("[data-sport]")')
+    assert handler.index('closest(".detail, .pro-extra")') < handler.index("openFixture(fixture.dataset.fixture)")
+    # "Show full matrix" still works: its handler lives inside the detail guard.
     assert 'event.target.id === "matrix-toggle"' in js
 
 
@@ -156,7 +158,9 @@ def test_back_button_always_visible_and_always_closes_detail():
     js = _js()
     assert 'state.detailOnly ? `<button class="btn secondary back"' not in js
     assert '<button class="btn secondary back" type="button" id="back">Back to fixtures</button>' in js
-    back = js[js.index('event.target.id === "back"'):]
+    # Back is handled inside the detail guard via closest() (so clicks on
+    # the button text work too), before any fixture lookup.
+    back = js[js.index('closest("#back")'):]
     back = back[: back.index("}", back.index("render();")) + 1]
     assert "state.detailOnly = false" in back
     assert "state.prediction = null" in back

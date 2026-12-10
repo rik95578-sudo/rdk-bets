@@ -2,9 +2,33 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 from app.config import settings
 
-ASSET_V = "7"  # bump with sw.js CACHE when static files change
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_VERSIONED = ("js/app.js", "js/pro.js", "css/app.css")
+
+
+def asset_version() -> str:
+    """Content hash of the shipped static files.
+
+    The version is derived from the file bytes, never hand-bumped: any
+    change to app.js, pro.js or app.css produces a new ?v=… URL and a new
+    service-worker cache name, so browsers and the service worker cannot
+    keep serving the previous JS/CSS. (A hand-bumped constant was the
+    reason the Dec 2026 button fixes never reached the live app: ASSET_V
+    stayed "7" across every fix, and the cache-first service worker kept
+    serving the v7 files forever while the server-side fixes landed.)
+    """
+    digest = hashlib.sha1()
+    for name in _VERSIONED:
+        digest.update(Path(_STATIC_DIR / name).read_bytes())
+    return digest.hexdigest()[:12]
+
+
+ASSET_V = asset_version()
 
 
 def render_index(splashes: list[tuple[int, int, int, int, int]]) -> str:

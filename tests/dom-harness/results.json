@@ -1,0 +1,70 @@
+{
+  "files": {
+    "app/static/js/app.js": {
+      "sha256": "f3a8dee98f184948f716c131a454d86fc1f0921f48c12e5623760be93bf89c39"
+    },
+    "app/static/js/pro.js": {
+      "sha256": "23452fb2c32b713b12a913043a9ff07341d6fc8a9e7edd17e7b5a1a620c441bc"
+    }
+  },
+  "environment": {
+    "node": "v24.22.1",
+    "jsdom": "31.0.1"
+  },
+  "results": [
+    {
+      "id": "3-competition",
+      "title": "Competition dropdown: select Europa League, survives re-render",
+      "status": "PASS",
+      "evidence": "select value after change+render=\"UEL\"; fixtures fetched with competition=UEL=true; last fixtures request=GET /api/sports/football/fixtures?days=16&competition=UEL"
+    },
+    {
+      "id": "1-summary",
+      "title": "Clicking <summary> inside .pro-extra does not close detail / reset competition",
+      "status": "PASS",
+      "evidence": "before: prediction=Roma v Porto, competition=UEL, <details>.open=true; after summary click: prediction=Roma v Porto, detail in DOM=true, fixture list shown=false, competition=UEL. Code path: app.js details guard at line 593 runs BEFORE sport branch at line 614; pro.js extraPlaceholder renders .pro-extra with data-sport at line 829."
+    },
+    {
+      "id": "2-back",
+      "title": "Back button (#back) closes the detail in narrow and desktop layouts — and stays closed when the in-flight fetch lands",
+      "status": "PASS",
+      "evidence": "narrow (width 390, detail-only): synchronously after Back click detail closed + prediction null=true; after the in-flight fetch landed: detail closed=true, list shown=true, prediction null=true | desktop (width 1280, split view): synchronously after Back click detail closed + prediction null=true; after the in-flight fetch landed: detail closed=true, list shown=true, prediction null=true. Handler: app.js .detail/.pro-extra block, event.target.closest('#back') (line 598); suspected root cause: openFixture() applies its awaited /api/predict response unconditionally in finally/render with no check that the fixture is still open (contrast loadFixtures' `if (path === fixturesPath())` guard)."
+    },
+    {
+      "id": "4-logbet",
+      "title": "Log bet shows inline stake form; Confirm logs the bet",
+      "status": "PASS",
+      "evidence": "inline form shown (#lb-stake + #lb-confirm); after Confirm: stored bets=1, logged stake=5, toast=\"Bet logged ✓ — Arsenal to win · Arsenal v Chelsea\""
+    },
+    {
+      "id": "5-delbet",
+      "title": "Delete bet removes the row",
+      "status": "PASS",
+      "evidence": "bet settled Won, then Delete clicked: stored bets=0, row gone=true, toast=\"Bet deletedUndo\", Undo button present=true"
+    },
+    {
+      "id": "6-export",
+      "title": "Export JSON creates toast + fallback link",
+      "status": "PASS",
+      "evidence": "toast=\"Bankroll exported — check your downloads (rdk-bets-bankroll-2026-12-10.json)\"; fallback link #bk-export-fallback present=true (href=blob:harness-fake-url, download=rdk-bets-bankroll-2026-12-10.json); note: jsdom has no real download, so only toast + fallback link are asserted"
+    },
+    {
+      "id": "7-alerts",
+      "title": "Turn on alerts reports inline (success or honest failure)",
+      "status": "PASS",
+      "evidence": "failure path (push key disabled): toast=\"Alerts couldn't be turned on here. On iPhone, open RDK BETS from the Home Screen icon (iOS 16.4+). You'll still see a badge in the app.\", inline card reports failure=true; success path (push key enabled): toast=\"Alerts on — you'll get 75%+ picks and 10%+ edges\", inline card status=\"\\n      Alerts\\n      \\n      Alerts are on for 75%+ picks and 10%+ edges.\", success=true. Handler: pro.js #push-on -> subscribePush(true), S.pushNote + toast on failure."
+    },
+    {
+      "id": "8-followups",
+      "title": "Follow-up chips render under a chat reply",
+      "status": "PASS",
+      "evidence": "chips=[\"Why is Arsenal favoured?\",\"What about BTTS?\"]; bot reply present=true; last bot msg=\"Arsenal are 55% to win this one.\""
+    },
+    {
+      "id": "hypothesis",
+      "title": "Hypothesis: <summary> click inside .pro-extra fires the sport branch before the details guard",
+      "status": "REFUTED",
+      "evidence": "Current files: details guard (app.js:593) precedes the sport branch (app.js:614), so the click returns early; detail stayed open, prediction intact, competition stayed UEL. The bug described (sport branch firing first) is NOT present in these files."
+    }
+  ]
+}

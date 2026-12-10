@@ -10,3 +10,4 @@ data/cache/**
 .DS_Store
 access_key.txt
 deploy/access_key.sha256
+tests/dom-harness/node_modules/
