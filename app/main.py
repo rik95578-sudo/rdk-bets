@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -18,6 +19,7 @@ from app import live, push, snapshot, storage
 from app import accuracy, safe_acca, superbrain, zeus
 from app import (boxing_brain, check100, ensemble, gamedna, history_cache,
                  live_reprice, oracle, selfheal, superteacher, whatif)
+from app import context_learn, fastupdate, signals as autolearn_signals
 from app.integrations import football_data_org, pitchapi, sportmonks
 from app.godmode import load_cached as load_cached_candidates
 from app.chat import answer as chat_answer
@@ -129,7 +131,22 @@ def create_app(
                 except Exception:
                     log.exception("snapshot restore failed")
                 try:
+                    import time as _wt
+
+                    _warm_started = _wt.time()
                     await asyncio.to_thread(hub.load)
+                    try:
+                        _snap = hub.snapshot()
+                        fastupdate.record_warmup(
+                            datetime.fromtimestamp(_warm_started, timezone.utc).isoformat(timespec="seconds"),
+                            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                            sports_loaded=len(_snap),
+                            fixtures=sum(len(getattr(s, "fixtures", []) or []) for s in _snap.values()),
+                            history_rows=sum(len(getattr(s, "matches", []) or []) for s in _snap.values()),
+                        )
+                        fastupdate.record_event("health", None, {"kind": "warmup", "loaded": hub.loaded})
+                    except Exception:  # noqa: BLE001
+                        log.exception("warmup record failed")
                 except Exception:
                     log.exception("initial data load failed; retrying on the next refresh")
                 await hub.refresh_loop()
@@ -338,7 +355,9 @@ def create_app(
                           "history_cache": history_cache.status(),
                           "boxing_brain_graded": boxing_brain.summary().get("graded")},
                 "ensemble_paused": [p["model"] for p in superteacher.status().get("paused") or []],
-                "selfheal": selfheal.status()}
+                "selfheal": selfheal.status(),
+                "autolearn": {"fastupdate": fastupdate.status(), "signals": autolearn_signals.status(),
+                              "context": context_learn.status()}}
 
     @app.get("/health", response_model=Health)
     @app.get("/api/health", response_model=Health)
@@ -549,6 +568,76 @@ def create_app(
     def emergency_redeploy_route() -> dict:
         return selfheal.redeploy()
 
+    @app.get("/api/updates")
+    def updates_route(since: int = Query(0, ge=0)) -> dict:
+        """Incremental updates only: events since a sequence number.
+
+        The frontend polls this instead of reloading whole sports — one
+        score, one odds move, one lineup change at a time. Never a full
+        reload, and the competition filter is never reset by it.
+        """
+        ev = fastupdate.events_since(since)
+        return {**ev, "summary": fastupdate.summarise_delta(ev.get("events") or []),
+                "loaded": hub.loaded}
+
+    @app.get("/api/keepalive")
+    def keepalive_route() -> dict:
+        _events = fastupdate.events_since(0).get("events") or []
+        _last = _events[-1].get("ts") if _events else None
+        return fastupdate.keepalive_status(_last)
+
+    @app.get("/api/autolearn")
+    def autolearn_route() -> dict:
+        return {"fastupdate": fastupdate.status(), "signals": autolearn_signals.status(),
+                "context": context_learn.status(), "clv": context_learn.clv_summary(),
+                "warmup": fastupdate.warmup_status(),
+                "note": "Signals with known=False are data the free feeds do not carry — "
+                        "they are listed, never invented, and never move a prediction."}
+
+    @app.get("/api/autolearn/signals")
+    def autolearn_signals_route() -> dict:
+        return autolearn_signals.status()
+
+    @app.get("/api/autolearn/clv")
+    def autolearn_clv_route() -> dict:
+        return context_learn.clv_summary()
+
+    @app.post("/api/autolearn/clv")
+    async def autolearn_clv_post_route(request: Request) -> dict:
+        body = await request.json()
+        return context_learn.record_clv(body.get("fixture_id"), body.get("market"),
+                                        body.get("selection"), body.get("model_price"),
+                                        body.get("closing_price"))
+
+    @app.post("/api/autolearn/context-event")
+    async def autolearn_context_event_route(request: Request) -> dict:
+        body = await request.json()
+        return context_learn.record_event(body.get("kind"), body.get("team"),
+                                          body.get("detail"), body.get("date"))
+
+    @app.post("/api/live/event")
+    async def live_event_route(request: Request) -> dict:
+        """Record a live event (goal / red card / injury) as reported.
+
+        Goals are re-priced by GET /api/live/reprice. Red cards and
+        injuries are NOT carried by the ESPN scoreboard feed, so they are
+        recorded here and labelled as such — no re-price is invented for
+        them, and the event is never claimed as feed-verified.
+        """
+        body = await request.json()
+        kind = str(body.get("kind") or "").strip().lower()
+        if kind not in ("goal", "red_card", "injury"):
+            raise HTTPException(status_code=400, detail="kind must be goal, red_card or injury")
+        ev = fastupdate.record_event(kind, body.get("fixture_id"),
+                                     {"home": body.get("home"), "away": body.get("away"),
+                                      "detail": body.get("detail"), "source": body.get("source") or "reported"})
+        if kind == "goal":
+            return {**ev, "repriced": False,
+                    "note": "Goal recorded. Re-price it with GET /api/live/reprice."}
+        return {**ev, "repriced": False,
+                "note": f"{kind.replace('_', ' ').title()} is not carried by the ESPN scoreboard feed — "
+                        "recorded as reported, no re-price applied, never invented."}
+
     @app.get("/api/ensemble")
     def ensemble_route(fixture_id: str, sport: str = "football") -> dict:
         _ready(hub)
@@ -567,9 +656,13 @@ def create_app(
             signals["sharp_money"] = (sharp, base[1], max(0.0, 1.0 - sharp - base[1]))
         return {"fixture_id": fixture_id, "home": pred.get("home"), "away": pred.get("away"),
                 **ensemble.ensemble_vote(signals, weights),
+                "autolearn_signals": autolearn_signals.status(),
                 "note": "Only models with real numbers vote. Dixon-Coles, RDK AI "
                         "and Elo share the base prediction here until their "
-                        "per-model graded records diverge — labelled, not hidden."}
+                        "per-model graded records diverge — labelled, not hidden. "
+                        "autolearn_signals lists which feeds exist; per-fixture "
+                        "values are known only when the feed carries them for that "
+                        "game, and unknown signals never move the vote."}
 
     @app.get("/api/match/{sport_id}/{fixture_id}/analysis")
     def match_analysis_route(sport_id: str, fixture_id: str) -> dict:
@@ -591,8 +684,13 @@ def create_app(
                                     if m["competition"] == comp and {m["home"], m["away"]} == {pred.get("home"), pred.get("away")}])
             except Exception:  # noqa: BLE001
                 pass
-        return check100.analyse100(pred.get("home") or "", pred.get("away") or "",
-                                   pred.get("competition_name") or sport_id, ctx, top_prob=top_prob)
+        return {**check100.analyse100(pred.get("home") or "", pred.get("away") or "",
+                                   pred.get("competition_name") or sport_id, ctx, top_prob=top_prob),
+                "autolearn": {"signals": autolearn_signals.status(),
+                              "context": context_learn.status(),
+                              "note": "Section D (injuries/lineups) and F (weather/pitch/referee) "
+                                      "checks are missing where the free feeds do not carry them — "
+                                      "they cap the verdict at WATCH, never guessed."}}
 
     @app.get("/api/live/reprice")
     def live_reprice_route() -> dict:
@@ -617,7 +715,7 @@ def create_app(
             out.append({"home": ev.get("home"), "away": ev.get("away"), "score": after["score"],
                         "clock": ev.get("clock"), "before": before, "after": after})
         return {"re-priced": out, "recent": live_reprice.recent(),
-                "note": "Re-pricing is a labelled estimate from the live score and time left. Red cards and injuries are not in this feed."}
+                "note": "Re-pricing is a labelled estimate from the live score and time left. Red cards and injuries are not in this feed — report one with POST /api/live/event and it is recorded as reported, never invented."}
 
     @app.get("/api/boxing/brain")
     def boxing_brain_route() -> dict:
@@ -753,10 +851,24 @@ def create_app(
         body = await request.json()
         message = str(body.get("message", ""))[:500]
         if not hub.loaded:
-            return {"answer": "I'm still loading the sports data. Give me a minute and ask again.", "source": "rules", "data": {}}
+            return {"answer": "I'm still loading the sports data. Give me a minute and ask again.", "source": "rules", "data": {}, "followups": []}
         import asyncio
 
-        return await asyncio.to_thread(chat_answer, hub, message, body.get("history") or [], body.get("context") or {},
+        context = body.get("context") or {}
+        # The game the user is looking at: resolve it server-side from the
+        # loaded board so follow-ups ("why?", "what about BTTS?") know which
+        # game is meant, and the chat never has to trust client numbers.
+        # _predict returns the full prediction (outcomes, markets, scores),
+        # which is what the chat's describe/BTTS/goals lines read.
+        if context.get("fixture_id") and not context.get("prediction"):
+            try:
+                context = dict(context)
+                context["prediction"] = _predict(
+                    hub, str(context.get("sport") or "football"),
+                    fixture_id=str(context["fixture_id"]))
+            except Exception:  # noqa: BLE001
+                pass
+        return await asyncio.to_thread(chat_answer, hub, message, body.get("history") or [], context,
                                        bool(body.get("llm", True)))
 
     @app.get("/api/push/key")
@@ -1000,8 +1112,20 @@ def create_app(
     @app.post("/api/ai/game-chat")
     async def ai_game_chat_route(request: Request) -> dict:
         body = await _body(request)
+        game_data = body.get("game_data")
+        if not game_data and body.get("fixture_id"):
+            # Resolve the game's real numbers server-side from the loaded
+            # board, so the caller never has to supply them (and can never
+            # invent them). Unknown fixture → honest "no data", not a guess.
+            try:
+                row = _find_fixture(str(body.get("fixture_id")))
+                if row is not None:
+                    sport_id = str(row.get("sport") or row.get("sport_id") or "football")
+                    game_data = _game_from_prediction(sport_id, str(body.get("fixture_id")))
+            except Exception:  # noqa: BLE001
+                game_data = None
         return ai_assistant.game_chat(body.get("fixture_id"), body.get("question") or "",
-                                      body.get("game_data"))
+                                      game_data)
 
     @app.post("/api/ai/upset-finder")
     async def ai_upset_finder_route(request: Request) -> dict:
@@ -1414,11 +1538,13 @@ def _background_cycle(hub: Hub) -> None:
     log_picks([c for c in cands if c["probability"] >= 0.70 and c["key"] != "draw"])
     settle(hub)
     try:
-        accuracy.grade_finished(hub)
+        graded = accuracy.grade_finished(hub)
         # SUPER AI Teacher learns from the newly graded games every cycle.
         from app import superteacher as _teacher
 
         _teacher.teach_from_accuracy()
+        if graded:
+            fastupdate.record_event("health", None, {"kind": "graded", "graded": graded})
     except Exception:  # noqa: BLE001 - grading must never break the cycle
         log.exception("accuracy grading failed")
     push.check_alerts(cands)

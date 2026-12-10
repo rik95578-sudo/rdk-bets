@@ -425,17 +425,47 @@ function renderInner() {
   }
 }
 
+// Filter-reset guard for refreshes / live updates: applySports() defaults
+// state.competition when it is null, but null also means the user chose
+// "All competitions", so a refresh would silently re-apply "E0". Record the
+// select's real value before a refresh render and restore it after.
+let preservedCompetition;
+function preserveCompetition() {
+  const select = compEl.querySelector("#comp");
+  preservedCompetition = select ? select.value : undefined;
+}
+function restoreCompetition() {
+  if (preservedCompetition === undefined) return;
+  const value = preservedCompetition;
+  preservedCompetition = undefined;
+  const select = compEl.querySelector("#comp");
+  if (!select) return;
+  if (!value) {
+    // The user had "All competitions": keep the filter open, do not re-apply a default.
+    state.competition = null;
+    select.value = "";
+    return;
+  }
+  if ([...select.options].some((opt) => opt.value === value)) {
+    state.competition = value;
+    select.value = value;
+  }
+}
+
 function applySports() {
   if (!state.sports.some((sport) => sport.id === state.sport) && state.sports[0]) {
     state.sport = state.sports[0].id;
   }
   const current = state.sports.find((sport) => sport.id === state.sport);
-  if (current?.competitions?.length && !state.competition) {
+  // Only pick a default competition on first load (nothing preserved), never
+  // over a choice the user already made during a refresh / live update.
+  if (preservedCompetition === undefined && current?.competitions?.length && !state.competition) {
     state.competition = current.id === "football" ? "E0" : current.competitions[0].id;
   }
 }
 
 async function loadSports(silent = false) {
+  preserveCompetition();
   const saved = LSC.get("/api/sports");
   if (saved && !state.sports.length) { state.sports = saved; applySports(); silent = true; }
   if (!silent) { state.loading = true; render(); }
@@ -450,6 +480,7 @@ async function loadSports(silent = false) {
     inflight -= 1; setUpdating(false);
     state.loading = false;
     render();
+    restoreCompetition();
     if (!state.error && state.tab === "fixtures") loadFixtures(silent);
   }
 }
@@ -655,6 +686,8 @@ if ("serviceWorker" in navigator) {
 window.RDKApp = {
   render,
   about: renderAbout,
+  currentPrediction: () => state.prediction,
+  currentSport: () => state.sport,
   openFixture(sport, id) {
     state.sport = sport;
     state.competition = null;

@@ -1364,3 +1364,65 @@ New: `tests/test_button_audit_app.py`, `tests/test_button_audit_pro.py`, `tests/
 Changed: `app/sports/football.py` (two 422 lines only — the rest of its diff is pre-existing uncommitted work), `app/static/js/app.js` (bugs 1b, 2, 7, 8, card click, Predict names), `app/static/js/pro.js` (bugs 3–6, toast, load-more, native dialogs removed), `app/static/css/app.css` (chip-row wrap only), `tests/test_personal_appnav.py` (date-dependent test fixed, see §14.4), `RDK_IMPROVEMENTS.md` (this §14).
 NOT pushed, NOT deployed — the parent agent decides the push/deploy.
 No colours changed anywhere (except the toast's own dark background/accent, see §14 intro). Ricardo's BETS was not touched.
+
+## 15. Full self-learning + fast update (10 Dec 2026 — uncommitted, not pushed)
+
+Ricardo: "I want all and everything it needs it doesn't matter how many". This is the build that makes RDK learn on its own and update quickly. Local clone only — NOT pushed, NOT deployed, Ricardo's BETS untouched, no keys, colours unchanged.
+
+### 15.1 Fast update — `app/fastupdate.py`
+
+- **Event log + delta endpoint.** `record_event()` keeps the last 500 events (score, odds_move, lineup, injury, red_card, goal, reprice, health) in memory + `autolearn_events.json` (Postgres-mirrored via storage). `GET /api/updates?since=<seq>` returns only what changed since that sequence, with a delta summary (scores/odds/lineups changed, fixtures touched) — the frontend polls this instead of reloading whole sports.
+- **Pre-warming.** The boot `_warm()` task now times `hub.load()` and records it with `record_warmup()` (`autolearn_warmup.json`: sports loaded, fixtures, history rows, seconds). `GET /api/autolearn` reports it; a first load that has never warmed reports `warmed: false`.
+- **Keep-alive.** `GET /api/keepalive` reports whether the last health event is within 240s and the plain-English guidance: Render's free tier sleeps, so ping `/healthz` every 240s or use an always-on instance. No paid service is bought, no API call is made by the check itself.
+- **Filter-reset bug fixed (real root cause).** `applySports()` in `app/static/js/app.js`, called on every refresh / `rdk:fresh`, defaulted `state.competition` to "E0" whenever it was null — but null also means the user chose "All competitions", so a refresh silently re-applied E0 (Premier League). Added `preserveCompetition()` / `restoreCompetition()` around the refresh render; a default is now picked only on first load. Verified with `node --check`; a live-browser check that "All competitions" survives a refresh was not possible from this environment.
+
+### 15.2 Self-learning signals — `app/signals.py`
+
+Pure functions, never raise, no network, every signal returns `{"value", "known", "source"}` and missing data is `known=False` — never invented:
+- **xG:** blend weight 0.35 when both teams' real xG is known (same as `goal_accuracy`), else "goals-only, no xG".
+- **Lineups/injuries:** canonical What-If rules — star out ×0.80, keeper out opponent ×1.20, returning star ×1.08 (reconciled to the canonical `goal_accuracy.RULES`; an earlier draft used ×1.10 and was corrected). Unknown → capped banner `[AWAITING LINEUP TELEMETRY — GOAL CONFIDENCE CAPPED]`.
+- **Sharp odds:** edge = model_prob × book_price − 1 only when a real book price exists; sharp-agrees within 5pts of Pinnacle.
+- **Weather:** rain ≥5mm ×0.92, wind ≥40 km/h ×0.95, stacking (mirrors `goal_accuracy.weather_adjust`).
+- **Referee:** strictness = cards/4.5 clamped 0.5–1.5, known only with 10+ games of history.
+- **Player-level:** per-game scorer/assister rates from real results only, known only with 5+ games.
+- **Set-pieces:** corners per game, known only with 5+ games; set-piece share is deliberately `None` (a true share needs total team goals, which the signal is not given — never guessed).
+- `apply_signals()` applies only known signals and lists the missing ones. `status()` names the real feeds (PitchAPI, API-Football, Sportmonks, Odds API, Open-Meteo/MET Norway) and states live values arrive per fixture.
+
+### 15.3 Context learning — `app/context_learn.py`
+
+- **Manager/transfers:** `record_event()` (manager_change / transfer_in / transfer_out only, capped 200); `manager_change_effect()` says re-fit from scratch when a change is ≤3 games old.
+- **Congestion/travel:** flags rest ≤2 days, ≥3 games in 7 days, or travel ≥1500 miles; haversine helper (London–Paris ≈343 km).
+- **Coverage (honest):** 9 sports from `app/hub.py`; women's football is "not carried by the free ESPN feed — labelled, not claimed"; lower leagues "partial — only where the free feed carries them".
+- **Backup live source:** primary ESPN scoreboard; backup football-data.org / Sportmonks where available; `scores_available` is False in backup mode unless a backup feed actually supplied scores.
+- **Closing line / CLV (the Billy Walters test):** `record_clv()` stores model price vs closing price (capped 1000); `clv_summary()` gives beat-close % and average CLV % overall and per market; empty state claims nothing.
+
+### 15.4 Wiring (so the new signals actually move predictions)
+
+- New routes: `GET /api/updates`, `GET /api/keepalive`, `GET /api/autolearn`, `GET /api/autolearn/signals`, `GET /api/autolearn/clv`, `POST /api/autolearn/clv`, `POST /api/autolearn/context-event`, `POST /api/live/event`.
+- `POST /api/live/event` records goal / red_card / injury as reported. Goals point to `GET /api/live/reprice`. Red cards and injuries are **not** carried by the ESPN scoreboard feed, so they are recorded and labelled as such — no re-price is invented for them.
+- `/api/status` now carries an `autolearn` block (fastupdate + signals + context).
+- `/api/ensemble` now returns `autolearn_signals` and a note that unknown per-fixture signals never move the vote.
+- `/api/match/{sport}/{fixture}/analysis` (100-Check) now returns an `autolearn` block; sections D (injuries/lineups) and F (weather/pitch/referee) stay missing where the feeds do not carry them and cap the verdict at WATCH.
+- `_background_cycle` records a `health` fast-update event whenever grading actually graded games; the Teacher still learns from them as before.
+
+### 15.5 Verification
+
+- Full suite: **427 passed, 0 failures** (336 before + 91 new: `tests/test_fastupdate.py` 18, `tests/test_signals.py` 38, `tests/test_context_learn.py` 26, `tests/test_autolearn_wiring.py` 9), run in `/tmp/rdk-venv` (a fresh clean venv could not be created — /tmp is a 512 MB tmpfs, nearly full — so the pre-existing venv was reused, as in earlier batches).
+- Boot smoke test (`SKIP_DATA_LOAD=1`): `/healthz`, `/api/status` (with `autolearn` block), `/api/updates`, `/api/keepalive`, `/api/autolearn`, `/api/autolearn/signals`, `/api/autolearn/clv`, `POST /api/live/event` (red card), `POST /api/autolearn/clv` — all 200. `node --check` passes on `app.js`.
+- Secret scan of the changed files: clean (no key/token/password values).
+
+### 15.6 NOT landed (honest list)
+
+- **Live video** — no legal free feed; Where-to-Watch links only, as before.
+- **Paid Sportmonks PSxG** — paid add-on, never claimed; goalkeeper weakness is learned from conceded rates, not PSxG.
+- **Red-card / injury re-pricing** — the ESPN scoreboard feed does not carry them, so they are recorded, not priced. A feed that does carry them (paid API-Football plan / Sportmonks) would be needed to price them.
+- **Real per-fixture xG / lineups / sharp odds values** — the signals module turns known values into adjustments; the values themselves only arrive when the free feeds carry them for that game. Most games will still show several signals as unknown until those feeds improve.
+- **Always-on hosting** — keep-alive guidance is written, but Render's free tier still sleeps without pings or a paid always-on instance. Nothing was bought.
+- **Live-browser check of the filter-reset fix** — source-level verified only; the parent should check live after deploy that "All competitions" survives a refresh.
+
+### 15.7 Files changed in this push (uncommitted, not pushed)
+
+New: `app/fastupdate.py`, `app/signals.py`, `app/context_learn.py`, `tests/test_fastupdate.py`, `tests/test_signals.py`, `tests/test_context_learn.py`, `tests/test_autolearn_wiring.py`.
+Changed: `app/main.py` (autolearn imports, warmup timing, background-cycle health event, 8 new routes, `autolearn` status block, ensemble + 100-Check autolearn blocks, live-reprice note), `app/signals.py` returning-star reconciled to ×1.08, `app/static/js/app.js` (filter-reset guard only), `RDK_IMPROVEMENTS.md` (this §15).
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+No colours changed anywhere. Ricardo's BETS was not touched.
