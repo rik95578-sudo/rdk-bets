@@ -191,7 +191,13 @@ def create_app(
                         if hub.loaded and _time.time() - last_save > 180:
                             last_save = _time.time()
                             await asyncio.to_thread(snapshot.save)
-                        if _time.time() - last_ping > 240:
+                        # Self-ping every 60s (SELF_PING_CADENCE_SECONDS):
+                        # while the app runs it calls its own /healthz so
+                        # the instance stays warm between outside pings.
+                        # _self_ping never raises and records its result
+                        # in the self-heal log, so a failed ping can never
+                        # crash this tick.
+                        if _time.time() - last_ping > selfheal.SELF_PING_CADENCE_SECONDS:
                             last_ping = _time.time()
                             await asyncio.to_thread(_self_ping)
                     except Exception:
@@ -1559,22 +1565,45 @@ def _restore() -> None:
     log.info("restored %s God Mode candidates; storage %s", n, storage.status()["backend"])
 
 
-def _self_ping() -> None:
-    """Keep the free instance awake between outside pings (Render sleeps after 15 idle minutes).
+def _self_ping() -> dict:
+    """Self-ping: while the app is running, call its own /healthz every
+    60 seconds so the instance stays warm between outside pings.
 
-    Uses the public URL so the request counts as inbound traffic. A 401 would be fine too;
-    /healthz is public."""
+    Uses the public URL so the request counts as inbound traffic. A 401
+    would be fine too; /healthz is public. Returns {"status", "detail"}
+    and records the result in the self-heal health log — never raises, so
+    a failed ping can never crash the tick. /api/keepalive is not called
+    here: it only returns the keep-alive status and has no side effect,
+    so pinging it would add a second call for nothing.
+
+    Honest limit: this only runs while the app is running. Once Render's
+    free tier has spun the service down, its own code is not running, so
+    nothing inside it can ping it awake — the outside 1-minute ping is
+    what wakes it. See app.selfheal.SELF_PING_NOTE."""
     import os
 
     import httpx
 
+    from app import selfheal as _selfheal
+
     base = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
     if not base:
-        return
+        result = {"status": "skipped",
+                  "detail": "No RENDER_EXTERNAL_URL set, so there is no public URL to ping (local run)."}
+        _selfheal.record_self_ping(result["status"], result["detail"])
+        return result
     try:
-        httpx.get(f"{base}/healthz", timeout=10)
+        resp = httpx.get(f"{base}/healthz", timeout=10)
+        if 200 <= resp.status_code < 400:
+            result = {"status": "ok", "detail": f"/healthz answered {resp.status_code}."}
+        else:
+            result = {"status": "failed", "detail": f"/healthz answered {resp.status_code}."}
     except Exception as exc:  # noqa: BLE001
-        log.info("self ping failed: %s", type(exc).__name__)
+        result = {"status": "failed", "detail": f"self ping failed: {type(exc).__name__}."}
+    _selfheal.record_self_ping(result["status"], result["detail"])
+    if result["status"] != "ok":
+        log.info("self ping %s: %s", result["status"], result["detail"])
+    return result
 
 
 def _prewarm_snapshot(hub: Hub) -> None:

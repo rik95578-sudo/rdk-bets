@@ -33,7 +33,12 @@ _LINEUP_KINDS = {"lineup", "injury"}
 _KEEPALIVE_GUIDANCE = (
     "Render's free tier sleeps after a period with no traffic, so the app needs "
     "a ping to /healthz at least every 240 seconds, or an always-on instance, "
-    "to stay awake. This check makes no network calls and buys no paid service."
+    "to stay awake. The app also pings itself every 60 seconds while it is "
+    "running, but a self-ping cannot wake the app once Render's free tier has "
+    "spun it down — when the service is asleep its own code is not running, "
+    "so nothing inside it can ping. The outside 1-minute ping is what wakes "
+    "it and keeps it from spinning down in the first place; self-ping is the "
+    "in-app backup. This check makes no network calls and buys no paid service."
 )
 
 _lock = threading.Lock()

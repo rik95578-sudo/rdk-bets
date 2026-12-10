@@ -1788,3 +1788,79 @@ feed gap, not a model gap. God Mode X will usually be empty for the
 same reason (lineups and sharp money unknown for most games). The
 paper bankroll starts at £1,000 with 0 settled paper bets — its
 record only grows from picks recorded from today.
+
+## 19. Self-ping inside the app (10 Dec 2026 — uncommitted, not pushed)
+
+Ricardo: "I want it to self ping" — the app should ping itself to stay
+awake, not rely only on the outside cron. Built in the app itself.
+
+### 19.1 What was already there (and what was missing)
+
+`app/main.py` already had a `_self_ping()` that called its own `/healthz`
+via `RENDER_EXTERNAL_URL` — but only every **240 seconds**, and it
+recorded **nothing**: no log entry, no status field, no way to tell if it
+had ever run. The `/api/keepalive` guidance also never said the key
+limit: a self-ping cannot wake the app from sleep.
+
+### 19.2 What landed
+
+- **60-second cadence:** the `_tick` loop now calls `_self_ping()` every
+  60 seconds (`selfheal.SELF_PING_CADENCE_SECONDS`, one constant, used by
+  both the tick and the tests), down from 240. It never runs faster than
+  60s and the tick's 15s loop is unchanged.
+- **Recorded, not silent:** `_self_ping()` returns
+  `{"status": "ok"/"failed"/"skipped", "detail": ...}` and records every
+  result via `selfheal.record_self_ping()` — last ping in state (shown in
+  `/api/status` → `selfheal` block as `last_self_ping_at` +
+  `last_self_ping` + `self_ping_cadence_seconds` + `self_ping_note`) and
+  one compact line in the self-heal health log (capped at 500 entries).
+  One log line per ping at most.
+- **Never crashes the tick:** `_self_ping()` and `record_self_ping()`
+  never raise — a failed ping, a broken store, or a missing public URL
+  (local run → "skipped") is recorded as a result, never an exception.
+  The tick's outer try/except stays as a second guard.
+- **Honest keepalive note:** `/api/keepalive` guidance now says in plain
+  English: the app pings itself every 60 seconds while it is running,
+  but a self-ping **cannot wake the app once Render's free tier has spun
+  it down** — when the service is asleep its own code is not running, so
+  nothing inside it can ping. The outside 1-minute cron ping is what
+  wakes it and keeps it from spinning down in the first place; self-ping
+  is the in-app backup. The same note is in `/api/status` selfheal block.
+- `/api/keepalive` itself is **not** pinged by the loop: it only returns
+  the keep-alive status and has no side effect, so a second call would
+  add traffic for nothing. The loop pings `/healthz` only.
+
+### 19.3 Verification
+
+- **Full suite: 513 passed, 0 failures** in a fresh clean venv
+  (`/tmp/rdk-venv`, built from `requirements.txt`; the old pre-existing
+  venv was lost in the VM restart) — 504 before this batch + 9 new in
+  `tests/test_selfping.py`: cadence is 60s; `should_self_ping` due at
+  61s / not due at 30s / due when never pinged; record shows in status
+  and health log; record never raises on broken storage; `_self_ping`
+  ok / failed / skipped (no public URL) all recorded, never raised;
+  keepalive guidance states the sleep limitation; `/api/status` route
+  carries `last_self_ping_at`.
+- Boot smoke test (`SKIP_DATA_LOAD=1`): `/healthz` 200,
+  `/api/status` selfheal block carries `last_self_ping_at: None` (no ping
+  yet — correct), `self_ping_cadence_seconds: 60`, and the sleep-limitation
+  note; `/api/keepalive` 200 with the new guidance.
+- Secret scan of the changed files: clean (no key/token/password values).
+
+### 19.4 Files changed in this push (uncommitted, not pushed)
+
+New: `tests/test_selfping.py`.
+Changed: `app/selfheal.py` (`SELF_PING_CADENCE_SECONDS = 60`,
+`SELF_PING_NOTE`, `should_self_ping()`, `record_self_ping()`, `status()`
+now carries last self-ping), `app/fastupdate.py` (keepalive guidance now
+states the sleep limitation, still mentions Render free tier + 240),
+`app/main.py` (`_self_ping()` returns + records a result, tick cadence
+240 → 60 via the shared constant), `RDK_IMPROVEMENTS.md` (this §19).
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+No colours changed anywhere. Ricardo's BETS was not touched.
+
+**Not landed / honest limits:** self-ping is an in-app backup only — it
+cannot wake a spun-down service, and it does not replace the outside
+1-minute cron ping. A live-browser check is not needed for this batch
+(no UI changed); the next deploy's `/api/status` should show
+`last_self_ping_at` filling in within a minute of the app loading.

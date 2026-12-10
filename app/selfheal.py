@@ -7,7 +7,12 @@ What this module does
 1. Health monitor: checks every sport's availability, fixture count and
    error, plus whether the app has finished loading, and logs every check
    (capped) to ``selfheal_health_log.json`` via ``app.storage`` (Postgres
-   mirror when DATABASE_URL is set), so the log survives deploys.
+   mirror when DATABASE_URL is set), so the log survives deploys. The same
+   loop records a self-ping every 60 seconds (``record_self_ping``): while
+   the app is running it calls its own /healthz, so the instance stays
+   warm between outside pings. A self-ping cannot wake the app once
+   Render's free tier has spun it down — that is the outside 1-minute
+   ping's job, and the /api/keepalive guidance says so in plain English.
 2. Auto bug detection + safe auto-remedies only. The remedies are a fixed
    whitelist — they NEVER delete data, NEVER change a locked prediction,
    NEVER change an env var, NEVER spend money and NEVER push code:
@@ -47,6 +52,22 @@ STATE_FILE = "selfheal_state.json"
 HEALTH_LOG_FILE = "selfheal_health_log.json"
 MAX_HEALTH_LOG = 500
 MAX_ACTIONS = 200
+
+# Self-ping: while the app is running, its own tick calls its own /healthz
+# every 60 seconds so the instance stays warm between outside pings.
+# Honest limit (also in the /api/keepalive guidance): a self-ping can only
+# run while the app is running. Once Render's free tier has spun the
+# service down, its own code is not running, so nothing inside it can ping
+# it awake. The outside 1-minute ping is what wakes it / keeps it from
+# spinning down in the first place; self-ping is the in-app backup.
+SELF_PING_CADENCE_SECONDS = 60
+SELF_PING_NOTE = (
+    "Self-ping keeps the app warm while it is running, but it cannot wake "
+    "the app from Render's free-tier sleep — when the service is spun down, "
+    "its own code is not running, so nothing inside it can ping. The "
+    "outside 1-minute ping is what wakes it and keeps it from spinning "
+    "down in the first place; self-ping is the in-app backup."
+)
 
 # Must stay identical to app.main.STALE_SPORT_MESSAGE (main.py imports this
 # module, so the text lives here too rather than creating a circular import).
@@ -102,6 +123,51 @@ def _log_action(state: dict, action: str, detail: str) -> dict:
     actions.append(entry)
     state["actions"] = actions[-MAX_ACTIONS:]
     return entry
+
+
+def should_self_ping(last_at_iso: str | None, now_iso: str | None = None,
+                   cadence_seconds: int = SELF_PING_CADENCE_SECONDS) -> bool:
+    """True when a self-ping is due: never pinged, or at least ``cadence``
+    seconds since the last one. Never raises; a bad timestamp means due."""
+    from datetime import datetime as _dt
+
+    try:
+        cadence = float(cadence_seconds) if cadence_seconds else float(SELF_PING_CADENCE_SECONDS)
+    except (TypeError, ValueError):
+        cadence = float(SELF_PING_CADENCE_SECONDS)
+    if not last_at_iso:
+        return True
+    try:
+        last = _dt.fromisoformat(str(last_at_iso).replace("Z", "+00:00"))
+        now = _dt.fromisoformat(str(now_iso).replace("Z", "+00:00")) if now_iso else _dt.now(timezone.utc)
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        return (now - last).total_seconds() >= cadence
+    except (TypeError, ValueError):
+        return True
+
+
+def record_self_ping(status: str, detail: str = "") -> dict:
+    """Record one self-ping result: last ping in state (shown in
+    /api/status) plus one compact line in the self-heal health log
+    (capped at 500 entries). Never raises — a failed record must never
+    break the tick that called it."""
+    try:
+        entry = {"at": _now(), "kind": "self_ping",
+                 "status": str(status or "unknown"),
+                 "detail": str(detail or "")[:200]}
+        state = _state()
+        state["last_self_ping"] = entry
+        _save_state(state)
+        log = _read(HEALTH_LOG_FILE, [])
+        log.append(entry)
+        _write(HEALTH_LOG_FILE, log[-MAX_HEALTH_LOG:])
+        return entry
+    except Exception:  # noqa: BLE001 - recording must never break the tick
+        return {"at": _now(), "kind": "self_ping", "status": str(status or "unknown"),
+                "detail": str(detail or "")[:200]}
 
 
 # ------------------------------------------------------------------ detection
@@ -397,8 +463,13 @@ def health_summary(loaded: bool, sports: dict) -> dict:
 def status() -> dict:
     """Compact block for /api/status."""
     state = _state()
+    last_ping = state.get("last_self_ping") or {}
     return {"auto_paused": bool(state.get("auto_paused")),
             "last_health_check_at": (state.get("last_health_check") or {}).get("at"),
             "last_auto_fix": state.get("last_auto_fix"),
             "last_update_check": state.get("last_update_check"),
+            "last_self_ping_at": last_ping.get("at"),
+            "last_self_ping": last_ping or None,
+            "self_ping_cadence_seconds": SELF_PING_CADENCE_SECONDS,
+            "self_ping_note": SELF_PING_NOTE,
             "rollbacks": int(state.get("rollbacks") or 0)}
