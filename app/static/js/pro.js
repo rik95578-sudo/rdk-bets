@@ -591,9 +591,14 @@
   let recog = null;
   function renderAI() {
     const msgs = S.chat.slice(-30).map((m) => `<div class="msg ${m.role}"><p>${esc(m.text).replace(/\n/g, "<br>")}</p>${m.source ? `<small>${m.source === "llm" ? "RDK AI · language model on live data" : "RDK AI · rule-based on live data"}</small>` : ""}</div>`).join("");
+    const cp = window.RDKApp?.currentPrediction?.();
+    const gameChip = cp && cp.home && cp.away
+      ? `<button type="button" class="btn secondary small" data-followup="What is the prediction for ${esc(cp.home)} v ${esc(cp.away)}?">Ask about ${esc(cp.home)} v ${esc(cp.away)}</button>` : "";
+    const chips = (S.chatFollowups || []).map((f) => `<button type="button" class="btn secondary small" data-followup="${esc(f)}">${esc(f)}</button>`).join("");
     return `<section class="card ai-card"><p class="kicker">Ask RDK AI</p>
       <p class="muted">Answers come from the live predictions in this app. High-confidence picks, not guarantees. 18+.</p>
       <div class="chat" id="chat">${msgs || `<div class="msg bot"><p>Ask me things like "best picks this week", "any value bets?", "Arsenal v Chelsea" or "how accurate are you?"</p></div>`}${S.chatBusy ? `<div class="msg bot"><p class="typing">Thinking…</p></div>` : ""}</div>
+      ${(gameChip || chips) ? `<div class="followups">${gameChip}${chips}</div>` : ""}
       <form id="chat-form" class="chat-form">
         <input id="chat-in" autocomplete="off" placeholder="Ask about a match or picks" enterkeyhint="send" aria-label="Message">
         <button type="button" class="btn secondary mic" id="mic" aria-label="Speak">🎤</button>
@@ -608,9 +613,28 @@
     text = (text || "").trim(); if (!text || S.chatBusy) return;
     S.chat.push({ role: "me", text }); S.chatBusy = true; LS.set("rdk_chat", S.chat.slice(-40)); rerender(); scrollChat();
     let reply;
+    // The game the user is looking at, so follow-ups ("why?", "BTTS?") know
+    // which game is meant. The server resolves the numbers from the loaded
+    // board — the client never sends a prediction of its own.
+    const context = {};
     try {
-      reply = await api("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: text, history: S.chat.slice(-8).map((m) => ({ role: m.role === "me" ? "user" : "assistant", content: m.text })) }) });
-    } catch (e) { reply = { answer: `Sorry, I couldn't reach the server (${e.message}).`, source: "rules" }; }
+      const cp = window.RDKApp?.currentPrediction?.();
+      if (cp && cp.home && cp.away) {
+        context.sport = window.RDKApp?.currentSport?.() || "football";
+        context.fixture_id = cp.fixture_id || null;
+        context.home = cp.home; context.away = cp.away;
+      }
+    } catch { /* no game open: chat answers without a game context */ }
+    // Never wait in silence: 25 seconds and the chat says so honestly,
+    // instead of showing "Thinking…" forever.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 25000);
+    try {
+      reply = await api("/api/chat", { method: "POST", signal: ctrl.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: text, history: S.chat.slice(-8).map((m) => ({ role: m.role === "me" ? "user" : "assistant", content: m.text })), context }) });
+    } catch (e) {
+      reply = { answer: e.name === "AbortError" ? "Sorry, that took too long — the server is busy. Try again in a moment." : `Sorry, I couldn't reach the server (${e.message}).`, source: "rules", followups: [] };
+    } finally { clearTimeout(timer); }
+    S.chatFollowups = reply.followups || [];
     S.chat.push({ role: "bot", text: reply.answer, source: reply.source }); S.chatBusy = false; LS.set("rdk_chat", S.chat.slice(-40));
     rerender(); scrollChat();
     if (S.call) speak(reply.answer, () => { if (S.call) listen(true); });
@@ -772,8 +796,15 @@
       }).catch(() => { S.pushNote = pushFail; toast(pushFail); rerender(); });
       return;
     }
-    if (t.id === "chat-clear") { S.chat = []; LS.set("rdk_chat", []); rerender(); return; }
-    if (t.id === "mic") { if ("speechSynthesis" in window) speechSynthesis.cancel(); listen(false); return; }
+    if (t.id === "chat-clear") { S.chat = []; S.chatFollowups = []; LS.set("rdk_chat", []); rerender(); return; }
+    const fu = t.closest("[data-followup]");
+    if (fu) { sendChat(fu.dataset.followup); return; }
+    if (t.id === "mic") {
+      // Voice input is not available in this browser (no SpeechRecognition,
+      // e.g. iOS Safari): say so plainly instead of failing silently.
+      if (!SR) { toast("Voice input isn't available in this browser — tap the mic on your keyboard to dictate, then Send."); const input = document.querySelector("#chat-in"); if (input) input.focus(); return; }
+      if ("speechSynthesis" in window) speechSynthesis.cancel(); listen(false); return;
+    }
     if (t.id === "call") {
       S.call = !S.call; S.callSR = undefined;
       if (S.call) {

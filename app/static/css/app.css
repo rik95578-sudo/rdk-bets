@@ -481,6 +481,8 @@ table.matrix td { background: rgba(61, 255, 143, var(--a, 0.08)); color: var(--t
 .gcol { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; font-size: 12px; color: var(--text-dim); }
 .gcol i { display: block; width: 100%; border-radius: 6px 6px 2px 2px; background: linear-gradient(var(--accent), var(--accent-2)); }
 .ai-card .chat { max-height: 52vh; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin: 10px 0; padding-right: 2px; }
+.followups { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 10px; }
+.followups .btn { padding: 6px 10px; font-size: 13px; min-height: 32px; }
 .msg { max-width: 88%; padding: 9px 12px; border-radius: 16px; font-size: 15px; line-height: 1.45; }
 .msg p { margin: 0; }
 .msg small { display: block; margin-top: 4px; font-size: 11px; color: var(--text-faint); }

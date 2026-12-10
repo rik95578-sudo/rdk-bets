@@ -1426,3 +1426,119 @@ New: `app/fastupdate.py`, `app/signals.py`, `app/context_learn.py`, `tests/test_
 Changed: `app/main.py` (autolearn imports, warmup timing, background-cycle health event, 8 new routes, `autolearn` status block, ensemble + 100-Check autolearn blocks, live-reprice note), `app/signals.py` returning-star reconciled to ×1.08, `app/static/js/app.js` (filter-reset guard only), `RDK_IMPROVEMENTS.md` (this §15).
 NOT pushed, NOT deployed — the parent agent decides the push/deploy.
 No colours changed anywhere. Ricardo's BETS was not touched.
+
+## 16. RDK AI CHAT fix — "not communicating properly" + full communication like Muse (10 Dec 2026 — uncommitted, not pushed)
+
+### 16.1 Diagnosis (why the chat felt broken)
+
+Live audit 9–10 Dec 2026: Send worked but a reply took ~19 seconds; Speak
+failed gracefully in the browser; Call hands-free started but its behaviour
+was unclear; Clear chat worked. The code showed why:
+
+1. **Every message waited on the remote LLM.** `app/chat.py: answer()` called
+   Pollinations with a 14-second timeout on *every* message — even a factual
+   picks list — and re-computed the whole God Mode pick list on every message
+   (`god_mode()` → `candidates()` over the whole board). A simple "best picks"
+   could sit silent for ~19 seconds with only a "Thinking…" bubble.
+2. **No context about the game on screen.** The frontend (`pro.js: sendChat`)
+   sent no context at all — no current fixture, sport or league — so the chat
+   could not answer "why?" or "what about BTTS?" about the game the user was
+   looking at. The backend `rule_answer` ignored conversation history
+   entirely (history was only passed to the LLM rephraser).
+3. **No memory across turns.** Nothing remembered the previous question, the
+   user's teams, or a correction.
+4. **Per-game chat existed but was unreachable.** `POST /api/ai/game-chat`
+   required the caller to supply `game_data` — the frontend never called it,
+   and there was no "Ask about this game" button anywhere.
+5. **Speak failed silently where the browser has no speech recognition**
+   (iOS Safari): the mic button called `listen()` which quietly focused the
+   input instead of saying so. Call mode only worked where `SpeechRecognition`
+   exists.
+6. **No timeout, no follow-ups.** `sendChat` had no timeout at all — a hung
+   request showed "Thinking…" forever — and no reply ever offered a next step.
+
+### 16.2 Fixes
+
+- **Speed (`app/chat.py`):** LLM timeout 14s → 5s. Factual lists and honest
+  no-data answers are never sent to the LLM at all (rephrasing a list risks
+  dropping picks; rephrasing "no data" risks inventing some) — they go out
+  instantly. God Mode picks and value rows are cached for 60 seconds.
+- **Context (`app/chat.py`, `app/main.py`, `app/static/js/pro.js`,
+  `app/static/js/app.js`):** the frontend now sends the game on screen
+  (`window.RDKApp.currentPrediction()` / `currentSport()`); the server
+  resolves it from the loaded board via `_predict` (full prediction: outcomes,
+  markets, scores) so follow-ups know which game is meant and the chat never
+  trusts client numbers. Follow-ups ("why?", "BTTS?", "Over 2.5?") answer
+  from that game's real numbers. One team named ("Will Arsenal win tonight?")
+  finds the only fixture that team is playing; ambiguous → asks for both teams.
+- **Memory (`app/chat.py`):** history is now read by the rule engine, not
+  only the LLM — the last "Team v Team" in the conversation resolves
+  follow-ups. First turn greets Ricardo by name and brings up what AI memory
+  holds (teams followed, games asked about). Corrections ("No, I meant…")
+  are stored as a note in AI memory and acknowledged.
+- **Listening (`app/chat.py`):** "no" after an offer stops it with "No
+  problem — I'll leave it there" and no further follow-ups. "What else?"
+  returns the *next* picks (6–10), not the same list again. Every reply
+  carries `followups` — the next useful question or offer ("want me to build
+  tonight's acca from these?"). The Safe Acca can be asked for by name.
+- **Full communication — CHAT_STYLE (`app/chat.py`):** warm plain British
+  English, contractions, short when the answer is short, deeper when it
+  needs it; remembers Ricardo, his teams/leagues/style; asks follow-ups;
+  listens ("no" stops, "what else?" gives more, corrections remembered);
+  honest about what it does not know and about accuracy; general chat
+  (via `ai_assistant.ask_anything`, labelled "general answer, not a
+  prediction") is kept separate from predictions and never mixed up.
+- **Voice (`app/chat.py`, `app/static/js/pro.js`):** every `/api/chat` reply
+  ships a `voice` payload (plain text ≤600 chars, `audio_generated: false`,
+  labelled text-to-speech ready) for Call mode to read aloud. The mic button
+  now says plainly, via toast, when voice input is not available in the
+  browser ("tap the mic on your keyboard to dictate, then Send") instead of
+  failing silently.
+- **Timeouts + feedback (`app/static/js/pro.js`):** `sendChat` now aborts
+  after 25 seconds with an honest "that took too long" message. Follow-up
+  chips render under the chat; an "Ask about {home} v {away}" chip appears
+  when a game is open. `.followups` CSS added (existing variables only).
+- **Per-game chat (`app/main.py`):** `POST /api/ai/game-chat` now resolves
+  `game_data` server-side from the fixture id when the caller does not
+  supply it; an unknown fixture answers "no data", never an invented score.
+
+### 16.3 Verification
+
+- Full suite: **455 passed, 0 failures** (427 before this batch + 28 new:
+  `tests/test_chat_fix.py` 14, `tests/test_chat_style.py` 14), run in
+  `/tmp/rdk-venv` (a fresh clean venv could not be created — /tmp is a 512 MB
+  tmpfs, nearly full — so the pre-existing venv was reused, as in earlier
+  batches). One failure found during the run (correction regex group index:
+  group 2, not 3) was fixed in the code, not by weakening the test. New tests pin: LLM timeout ≤5s,
+  picks answer fast with no LLM call, God Mode picks cached (1 call for 2
+  questions), chat route answers in <5s with follow-ups, second turn
+  remembers the first, BTTS follow-up uses the same game, per-game question
+  uses that fixture's numbers, single-team question finds the only fixture,
+  unknown fixture is honest not invented, game-chat route admits no data,
+  every reply ships a voice payload and follow-ups, the JS has the timeout /
+  follow-up chips / mic message, greeting by name, memory recall, "what
+  else?" gives the next picks, a correction is stored and acknowledged, "no"
+  stops the offer, general questions are labelled general.
+- Boot smoke test (`SKIP_DATA_LOAD=1`): `/healthz`, `/api/status`,
+  `POST /api/chat` ("best picks" → honest "no picks at 70% right now"),
+  `POST /api/ai/game-chat` (unknown fixture → "no data") — all 200.
+- `node --check` passes on `app.js` and `pro.js`. Secret scan of the changed
+  files: clean (no key/token/password values).
+- Live-browser verification still needed after deploy: a real chat turn in
+  the app (Send → fast reply with follow-up chips), the "Ask about this
+  game" chip on an open fixture, and the mic button's honest message on iOS
+  Safari (no SpeechRecognition there).
+
+### 16.4 Files changed in this push (uncommitted, not pushed)
+
+New: `tests/test_chat_fix.py`, `tests/test_chat_style.py`.
+Changed: `app/chat.py` (CHAT_STYLE, 5s LLM cap, 60s picks/value cache,
+context + history + memory + listening, follow-ups, voice payload, general
+chat routing, defensive `_describe`), `app/main.py` (chat route resolves
+context fixture server-side via `_predict`; game-chat resolves game data
+server-side), `app/static/js/pro.js` (25s timeout, context, follow-up chips,
+"Ask about this game" chip, honest mic message), `app/static/js/app.js`
+(`window.RDKApp.currentPrediction()` / `currentSport()`), `app/static/css/app.css`
+(`.followups` only, existing variables), `RDK_IMPROVEMENTS.md` (this §16).
+NOT pushed, NOT deployed — the parent agent decides the push/deploy.
+No colours changed anywhere. Ricardo's BETS was not touched.
